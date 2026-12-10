@@ -10,8 +10,10 @@ check all of it on your laptop. The decisions and their tradeoffs are in
 Status as of 2026-12-10: Phase 1 build-order steps 4 (OpenTelemetry) and 5
 (docker-compose with Prometheus, Tempo and Grafana, one dashboard) are done.
 The stack was run end to end in the environment that wrote it, with a fake
-model server in place of Ollama (see "What was checked"). Steps 6 to 8
-(budgets, batching, the k6 load test) are next.
+model server in place of Ollama (see "What was checked"). Step 6 (API keys
+and budgets) followed in [the budgets walkthrough](phase-1-budgets.md); the
+stack's gateway now needs a key, which step 1 below creates. Steps 7 and 8
+(batching, the k6 load test) are next.
 
 ## What exists now
 
@@ -243,23 +245,37 @@ docker compose -f infra/docker-compose.yml logs -f model-pull
 docker compose -f infra/docker-compose.yml ps -a
 ```
 
+Since the budgets slice ([ADR-004](../adr/004-tenant-keys-and-token-budgets-in-redis.md)),
+the stack's gateway needs an API key. Create a tenant with a budget big
+enough not to get in the way, and a key for it (the
+[budgets walkthrough](phase-1-budgets.md) explains both):
+
+```bash
+make admin ARGS="set-tenant dev --tokens-per-minute 1000000"
+make admin ARGS="create-key dev"
+export MAF_KEY=maf_...   # paste the key it printed
+```
+
 ### 2. Send traffic
 
 ```bash
 # One answer, as JSON:
-curl -s http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "qwen2.5:0.5b", "messages": [{"role": "user", "content": "Say hello in five words"}]}'
 
 # Twenty streamed answers, five at a time, with token counts:
 for i in $(seq 1 20); do
-  curl -s -o /dev/null http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+  curl -s -o /dev/null http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
     -d '{"model": "qwen2.5:0.5b", "stream": true, "stream_options": {"include_usage": true},
          "messages": [{"role": "user", "content": "Write two sentences about the sea"}]}' &
   [ $((i % 5)) = 0 ] && wait
 done; wait
 
 # A model that does not exist: a 404, counted as upstream_rejected, no model label:
-curl -s http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "no-such-model", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
@@ -277,22 +293,26 @@ curl -s http://localhost:8000/v1/chat/completions -H 'content-type: application/
 ```bash
 # a) Time to first chunk is real. With qwen2.5:0.5b on a CPU expect well under
 #    a second; with 7B, a few seconds. Compare with what you see in curl:
-time curl -sN http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+time curl -sN http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "qwen2.5:0.5b", "stream": true, "messages": [{"role": "user", "content": "Count to 20"}]}' | head -c 300
 
 # b) Ollama's stream shape matches the chunk definition: the first event should
 #    be {"role":"assistant","content":"..."}. If Ollama puts the first word in
 #    that event, it counts (it has text); if the content is empty, it is skipped.
-curl -sN http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+curl -sN http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "qwen2.5:0.5b", "stream": true, "messages": [{"role": "user", "content": "hi"}]}' | head -n 3
 
 # c) Streamed token counts arrive with include_usage (the last data event before [DONE]):
-curl -sN http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+curl -sN http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "qwen2.5:0.5b", "stream": true, "stream_options": {"include_usage": true},
        "messages": [{"role": "user", "content": "hi"}]}' | tail -n 4
 
 # d) No prompt text reaches the telemetry backends. Send a marker, wait, search:
-curl -s -o /dev/null http://localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+curl -s -o /dev/null http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MAF_KEY" -H 'content-type: application/json' \
   -d '{"model": "qwen2.5:0.5b", "messages": [{"role": "user", "content": "zebra-canary-7731"}]}'
 sleep 20
 curl -s 'http://localhost:9090/api/v1/series?match[]={job="gateway"}' | grep -c zebra-canary   # expect 0
@@ -375,9 +395,10 @@ Not checked, because the environment could not download a model:
 
 ## Next slices (roadmap Phase 1, steps 6 to 8)
 
-1. **Per-tenant API keys and token budgets** in Redis, keys hashed at rest.
-   Decide then whether the gateway sets `include_usage` itself so streamed
-   calls always have token counts.
+1. **Per-tenant API keys and token budgets** in Redis, keys hashed at rest:
+   done, see the [budgets walkthrough](phase-1-budgets.md). The gateway does
+   not set `include_usage` itself; streams without it are charged an
+   estimate (ADR-004 §4).
 2. **Batching experiment:** a queue in the gateway, which brings the
    queue-depth metric and panel.
 3. **k6 load test,** whose latency/throughput chart is the Phase 1 gate. It

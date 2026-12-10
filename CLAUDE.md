@@ -15,8 +15,9 @@ network-ops MCP agent, guardrails/red team, Kubernetes + Cilium zero trust.
 - make lint    ruff check + format check
 - make format  apply ruff autofixes and formatting
 - make test    pytest
-- make run     gateway on :8000 with reload (needs Ollama on :11434)
-- make up      docker compose up (once it exists)
+- make run     gateway on :8000 with reload, API keys off (needs Ollama on :11434)
+- make up      build and start the local stack (infra/docker-compose.yml)
+- make admin   gateway-admin in the stack, e.g. make admin ARGS="list"
 
 ## Rules
 - Plan before implementing anything over ~50 lines; wait for approval.

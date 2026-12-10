@@ -16,7 +16,7 @@ each layer costs and what it stops.
 | Phase | What it proves | State |
 |---|---|---|
 | 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done, pending merge |
-| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, and the `make up` stack with a Grafana dashboard done; budgets, batching, load test next |
+| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, the `make up` stack with a Grafana dashboard, and per-tenant API keys and token budgets done; batching and load test next |
 | 2. Network-ops MCP server | An agent answers questions from live switch data, and cannot change config without approval | Planned |
 | 3. Guardrails and red team | Attack success rate before and after guardrails, mapped to OWASP LLM Top 10 and MITRE ATLAS | Planned |
 | 4. Kubernetes, Cilium, eBPF | A guardrail bypass still cannot exfiltrate data, because the network says no | Planned |
@@ -34,7 +34,7 @@ flowchart LR
     client["Client<br/>(any OpenAI SDK, k6, agent)"] --> gw["Gateway<br/>FastAPI, OpenAI-compatible API"]
     gw --> model["Model server<br/>Ollama (local), vLLM later"]
     gw --> otel["OpenTelemetry Collector<br/>Prometheus, Tempo, Grafana"]
-    gw -.-> redis["Redis<br/>tenant token budgets"]
+    gw --> redis["Redis<br/>API keys, token budgets"]
     agent["Network-ops MCP agent"] -.-> gw
     agent -.-> switch["Cisco DevNet NX-OS sandbox"]
     guard["Guardrails"] -.- gw
@@ -62,6 +62,16 @@ OpenTelemetry Collector, Prometheus, Tempo and Grafana with one dashboard.
 Why: [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md). Walkthrough:
 [docs/walkthroughs/phase-1-telemetry.md](docs/walkthroughs/phase-1-telemetry.md).
 
+**API keys and token budgets** (`tenants.py`, `budget.py`, `admin.py`):
+each request needs a tenant's API key (`Authorization: Bearer`, as OpenAI
+clients send it), stored in Redis only as a SHA-256 hash. Each tenant has a
+token bucket in Redis, updated atomically by a Lua script: a request reserves
+its estimated cost before the model is called, gets 429 with `Retry-After`
+if it does not fit, and is charged its real token count afterwards. If Redis
+is down, requests are refused, not let through. Why:
+[ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md).
+Walkthrough: [docs/walkthroughs/phase-1-budgets.md](docs/walkthroughs/phase-1-budgets.md).
+
 **Supply-chain and secret hygiene** (Phase 0):
 
 - One `uv.lock` for every service; CI fails if it is stale.
@@ -82,7 +92,7 @@ make setup                 # install deps and the pre-commit hooks
 make lint                  # ruff lint and format check (what CI runs)
 make test                  # pytest, no model needed
 ollama pull qwen2.5:0.5b   # a small model for trying it out
-make run                   # gateway on http://127.0.0.1:8000, docs at /docs
+make run                   # gateway on http://127.0.0.1:8000, docs at /docs (no API keys)
 ```
 
 Then:
@@ -93,13 +103,16 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model": "qwen2.5:0.5b", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-Or run the whole stack in Docker (model included, no Ollama install needed),
-with the same `curl` afterwards:
+Or run the whole stack in Docker (model included, no Ollama install needed).
+Its gateway requires an API key, so create one and add it to the same `curl`
+as `-H "Authorization: Bearer $MAF_KEY"`:
 
 ```bash
-make up                    # Ollama, gateway, collector, Prometheus, Tempo, Grafana
+make up                    # Ollama, gateway, Redis, collector, Prometheus, Tempo, Grafana
                            # dashboard at http://localhost:3000
-make down                  # stop; downloaded model and stored data are kept
+make admin ARGS="set-tenant dev --tokens-per-minute 100000"
+make admin ARGS="create-key dev"   # prints the key once
+make down                  # stop; downloaded model, keys and stored data are kept
 ```
 
 ## Repository layout
@@ -123,6 +136,7 @@ tradeoffs and the alternatives considered:
 - [ADR-001](docs/adr/001-secret-scanning-and-commit-hooks.md): secret scanning and commit hooks, in three layers
 - [ADR-002](docs/adr/002-gateway-proxies-openai-compatible-upstream.md): the gateway as a validating proxy to an OpenAI-compatible model server
 - [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
+- [ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md): tenant API keys hashed in Redis, and token budgets as a Redis token bucket with reserve-then-settle
 
 ## Security
 
