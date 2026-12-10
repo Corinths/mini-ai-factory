@@ -16,7 +16,7 @@ each layer costs and what it stops.
 | Phase | What it proves | State |
 |---|---|---|
 | 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done, pending merge |
-| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming done; telemetry, budgets, load test next |
+| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, and the `make up` stack with a Grafana dashboard done; budgets, batching, load test next |
 | 2. Network-ops MCP server | An agent answers questions from live switch data, and cannot change config without approval | Planned |
 | 3. Guardrails and red team | Attack success rate before and after guardrails, mapped to OWASP LLM Top 10 and MITRE ATLAS | Planned |
 | 4. Kubernetes, Cilium, eBPF | A guardrail bypass still cannot exfiltrate data, because the network says no | Planned |
@@ -33,7 +33,7 @@ Where it is heading. Dashed links are planned; solid ones exist today.
 flowchart LR
     client["Client<br/>(any OpenAI SDK, k6, agent)"] --> gw["Gateway<br/>FastAPI, OpenAI-compatible API"]
     gw --> model["Model server<br/>Ollama (local), vLLM later"]
-    gw -.-> otel["OpenTelemetry<br/>Prometheus, Tempo, Grafana"]
+    gw --> otel["OpenTelemetry Collector<br/>Prometheus, Tempo, Grafana"]
     gw -.-> redis["Redis<br/>tenant token budgets"]
     agent["Network-ops MCP agent"] -.-> gw
     agent -.-> switch["Cisco DevNet NX-OS sandbox"]
@@ -52,6 +52,15 @@ allow-list of fields, forwards only what it validated, streams answers as
 server-sent events, maps each upstream failure to its own error, and never
 puts prompt text in an error message. Walkthrough:
 [docs/walkthroughs/phase-1-gateway.md](docs/walkthroughs/phase-1-gateway.md).
+
+**Telemetry and the local stack** (`services/gateway/src/gateway/telemetry.py`,
+`infra/`): every model call is a trace and a set of OpenTelemetry metrics
+named by the GenAI semantic conventions: call duration, time to first chunk,
+time per output chunk, and token counts, as histograms so p50 and p99 can be
+read. Never prompt or answer text. `make up` runs Ollama, the gateway, an
+OpenTelemetry Collector, Prometheus, Tempo and Grafana with one dashboard.
+Why: [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md). Walkthrough:
+[docs/walkthroughs/phase-1-telemetry.md](docs/walkthroughs/phase-1-telemetry.md).
 
 **Supply-chain and secret hygiene** (Phase 0):
 
@@ -84,10 +93,20 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model": "qwen2.5:0.5b", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
+Or run the whole stack in Docker (model included, no Ollama install needed),
+with the same `curl` afterwards:
+
+```bash
+make up                    # Ollama, gateway, collector, Prometheus, Tempo, Grafana
+                           # dashboard at http://localhost:3000
+make down                  # stop; downloaded model and stored data are kept
+```
+
 ## Repository layout
 
 ```
-services/<name>/     one package per layer, each with src/ and tests/
+services/<name>/     one package per layer, each with src/, tests/ and a Dockerfile
+infra/               docker-compose stack and the configs of its services
 docs/adr/            architecture decision records: what was decided, why, tradeoffs
 docs/walkthroughs/   how each phase's code works, line by line, and how to verify it
 docs/PLAN.md         what the project is
@@ -103,6 +122,7 @@ tradeoffs and the alternatives considered:
 - [ADR-000](docs/adr/000-monorepo-and-tooling.md): monorepo, uv workspace, FastAPI, Ruff, pytest, CI hardening
 - [ADR-001](docs/adr/001-secret-scanning-and-commit-hooks.md): secret scanning and commit hooks, in three layers
 - [ADR-002](docs/adr/002-gateway-proxies-openai-compatible-upstream.md): the gateway as a validating proxy to an OpenAI-compatible model server
+- [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md) (proposed): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
 
 ## Security
 

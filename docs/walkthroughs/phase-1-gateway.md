@@ -8,7 +8,8 @@ document is the "how does it actually work" companion.
 
 Status as of 2026-12-10: Phase 1 build-order steps 2 (OpenAI-compatible
 endpoint) and 3 (streaming) are done. Steps 1 (pull a model) and the manual
-check below need your machine. Steps 4 to 8 (telemetry, compose, budgets,
+check below need your machine. Steps 4 and 5 (telemetry, compose) followed
+in [the telemetry walkthrough](phase-1-telemetry.md); steps 6 to 8 (budgets,
 batching, k6) are next.
 
 ## What exists now
@@ -312,10 +313,8 @@ Not checked, because it needs your machine:
 
 ## Next slices (roadmap Phase 1, steps 4 to 8)
 
-1. **Telemetry:** OpenTelemetry trace per request, histograms for latency and
-   TTFT, token counts as attributes, never prompt text.
-2. **docker-compose and `make up`:** Ollama, gateway, Prometheus, Tempo,
-   Grafana, with one dashboard.
+1. **Telemetry:** done, see [phase-1-telemetry.md](phase-1-telemetry.md).
+2. **docker-compose and `make up`:** done, same walkthrough.
 3. **Per-tenant API keys and token budgets** in Redis (keys hashed at rest).
 4. **Batching experiment** and the **k6 load test**, whose latency/throughput
    chart is the Phase 1 gate.

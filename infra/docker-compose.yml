@@ -13,9 +13,10 @@
 #                                              ^
 #                       grafana:3000 ----------+  (dashboards read both)
 #
-# Every published port is bound to 127.0.0.1, so nothing here is reachable
-# from other machines on your network. Inside the stack, services reach each
-# other by service name (http://ollama:11434) on compose's private network.
+# Every published port (8000, 3000, 9090) is bound to 127.0.0.1, so nothing
+# here is reachable from other machines on your network. Inside the stack,
+# services reach each other by service name (http://ollama:11434) on
+# compose's private network.
 # Walkthrough: docs/walkthroughs/phase-1-telemetry.md
 
 # Fixed project name, so `docker compose -f infra/docker-compose.yml` works
@@ -34,9 +35,11 @@ services:
       # Models are several GB; keep them in a named volume so `make down` and
       # image upgrades do not throw them away.
       - ollama-models:/root/.ollama
-    ports:
-      # Published so you can also use the `ollama` CLI from the laptop.
-      - "127.0.0.1:11434:11434"
+    # No published port. Only the gateway talks to it, inside the stack. This
+    # also avoids a clash with an Ollama you installed on the laptop itself
+    # (phase-1-gateway walkthrough), which already uses port 11434. To use
+    # the CLI on this one:
+    #   docker compose -f infra/docker-compose.yml exec ollama ollama list
     healthcheck:
       # `ollama list` succeeds once the server answers.
       test: ["CMD", "ollama", "list"]
