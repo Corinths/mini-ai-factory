@@ -54,7 +54,7 @@ Constraints:
 | Cardinality | Client-chosen model name goes on metrics only if the upstream accepted it; `error.type` is a short fixed list |
 | Streaming | Parse a copy of the SSE stream on the side; relay the original bytes; cap the parser's buffer at 1 MiB |
 | Content | Never: no prompt, answer or key text in spans, metrics or logs. Enforced by a test |
-| Not yet | Queue depth, cost per request, spans inside the model server |
+| Not yet | Cost per request, spans inside the model server (queue depth arrived with ADR-006) |
 
 The sections below explain each choice: how it works, why, what it costs, and
 what else was considered.
@@ -467,10 +467,10 @@ SDK, so they also catch mistakes in names, units, parents and attributes.
 
 ## Not done yet, on purpose
 
-- **Queue depth.** The gateway has no queue: every request goes straight to
-  the upstream. Ollama queues internally but does not expose the depth. The
-  metric arrives with the batching slice, which adds a queue the gateway
-  owns.
+- **Queue depth.** Done: the batching slice added a queue the gateway owns,
+  with depth, wait time and rejections as metrics
+  ([ADR-006](006-batching-as-parallel-slots-and-a-fair-queue.md) §5). Before
+  it, Ollama queued internally and did not expose the depth.
 - **Cost per request.** Needs a price per token per model, which needs the
   budgets slice. Token counters are the input it will use.
 - **Spans for tokenize, generate, tool calls** (`docs/ROADMAP.md`). The first
@@ -517,8 +517,9 @@ walkthrough).
 
 - **The GenAI conventions change or reach Stable.** Update the constants in
   `telemetry.py` and the dashboard queries together.
-- **The batching slice lands.** Add queue depth and a finer per-chunk bucket
-  View.
+- **The batching slice lands.** Queue depth: done (ADR-006). A finer
+  per-chunk bucket View: still open, worth adding if the laptop's time per
+  chunk sits inside one bucket.
 - **The upstream becomes vLLM.** Check that its spans join the trace, and
   whether its first chunk carries text (§7).
 - **A log pipeline is added.** Keep FastAPI's logs off or scrub validation

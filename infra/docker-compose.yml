@@ -35,6 +35,15 @@ services:
       # Models are several GB; keep them in a named volume so `make down` and
       # image upgrades do not throw them away.
       - ollama-models:/root/.ollama
+    environment:
+      # How many requests Ollama works on at once (ADR-006). It runs them
+      # together, so more slots means more tokens per second in total but a
+      # slower answer for each; each slot also reserves memory for its own
+      # context. Set explicitly so runs are comparable: Ollama otherwise picks
+      # a value itself. Compare values with the load test, e.g.
+      #   make up OLLAMA_NUM_PARALLEL=4
+      # The gateway's queue below uses the same number.
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
     # No published port. Only the gateway talks to it, inside the stack. This
     # also avoids a clash with an Ollama you installed on the laptop itself
     # (phase-1-gateway walkthrough), which already uses port 11434. To use
@@ -93,6 +102,10 @@ services:
       # tenant and a key with `make admin` (see the budgets walkthrough).
       GATEWAY_AUTH_MODE: api_key
       GATEWAY_REDIS_URL: redis://redis:6379/0
+      # The fair admission queue (ADR-006): as many requests at the model as
+      # Ollama has slots, so requests wait in the gateway's queue, which takes
+      # turns between tenants, rather than in Ollama's, which does not.
+      GATEWAY_UPSTREAM_MAX_CONCURRENCY: ${OLLAMA_NUM_PARALLEL:-2}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -212,6 +225,7 @@ services:
       MAX_TOKENS: ${MAX_TOKENS:-}
       STREAM: ${STREAM:-}
       MODEL: ${MODEL:-}
+      RUN: ${RUN:-}
     volumes:
       - ../loadtest:/scripts:ro
       # summary.json lands in loadtest/results/ (git-ignored).

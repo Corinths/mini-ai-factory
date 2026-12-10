@@ -28,8 +28,9 @@
 //                   step finish before the next starts. Default 30s.
 //   MAX_TOKENS      Output length cap per request. Default 128.
 //   STREAM          true (default) or false.
-//   RESULTS         Where the summary JSON goes. Default /results/summary.json
-//                   (loadtest/results/ on your machine).
+//   RUN             A name for this run; results go to /results/<RUN>.json
+//                   (loadtest/results/ on your machine). Default "summary".
+//                   Name runs to compare them, e.g. RUN=parallel-2.
 
 import http from 'k6/http';
 import { check } from 'k6';
@@ -44,7 +45,9 @@ const STEP_DURATION_S = seconds(__ENV.STEP_DURATION || '60s');
 const STEP_GAP_S = seconds(__ENV.STEP_GAP || '30s');
 const MAX_TOKENS = Number(__ENV.MAX_TOKENS || 128);
 const STREAM = (__ENV.STREAM || 'true') === 'true';
-const RESULTS = __ENV.RESULTS || '/results/summary.json';
+const RUN = __ENV.RUN || 'summary';
+if (!/^[A-Za-z0-9_-]+$/.test(RUN)) throw new Error(`RUN may hold letters, digits, - and _ only, got "${RUN}"`);
+const RESULTS = `/results/${RUN}.json`;
 
 // Read here, in the init context, so a missing key stops the run before any
 // request is sent. The key is only ever put in a request header; it is never
@@ -262,6 +265,7 @@ function usageTokens(text) {
 export function handleSummary(data) {
   data.run = {
     started_at_ms: data.setup_data ? data.setup_data.startedAt : null,
+    name: RUN,
     base_url: BASE_URL,
     model: MODEL,
     rates: RATES,

@@ -6,7 +6,7 @@
 
 Run with `make chart`, or directly:
 
-    uv run loadtest/chart.py [--summary loadtest/results/summary.json]
+    uv run loadtest/chart.py [--summary loadtest/results/summary.json ...]
                              [--out docs/images/latency-throughput.png]
                              [--prometheus http://localhost:9090] [--tenant loadtest]
 
@@ -14,6 +14,10 @@ The block at the top of this file is inline script metadata (PEP 723): `uv run`
 reads it and runs the script in a throwaway environment with exactly that
 matplotlib version. The chart tool's dependency stays out of the workspace
 lock, so the gateway's image never carries a plotting library.
+
+Give --summary more than once (make chart RUNS="a b") to draw several runs
+over each other, one colour per run: that is how settings are compared, for
+example Ollama with 1, 2 and 4 parallel slots (ADR-006).
 
 The chart has two panels, both with one point per step of the run:
 
@@ -143,63 +147,104 @@ def add_ttft(steps: list[dict], summary: dict, base_url: str, tenant: str) -> bo
     return True
 
 
-def draw(steps: list[dict], summary: dict, out: Path, with_ttft: bool) -> None:
+class Run:
+    """One load test run: its name, settings and per-step numbers."""
+
+    def __init__(self, name: str, summary: dict, steps: list[dict]) -> None:
+        self.name = name
+        self.summary = summary
+        self.steps = steps
+        self.with_ttft = False
+
+
+def draw(runs: list[Run], out: Path) -> None:
+    """Draw one run, or several runs over each other to compare them.
+
+    One run: each latency series (p50, p99, TTFT) in its own colour. Several
+    runs: one colour per run, line style per series (solid p50, dashed p99,
+    dotted TTFT p50), so a better run is simply the lower, further-right line.
+    """
     import matplotlib
 
     matplotlib.use("Agg")  # Write a file; no window, works without a display.
     import matplotlib.pyplot as plt
 
-    run = summary["run"]
+    run = runs[0].summary["run"]
     fig, (left, right) = plt.subplots(1, 2, figsize=(12, 5), layout="constrained")
     mode = "streamed" if run["stream"] else "non-streamed"
     fig.suptitle(
-        f"Gateway baseline: {run['model']}, {mode}, max_tokens={run['max_tokens']}, "
+        f"Gateway: {run['model']}, {mode}, max_tokens={run['max_tokens']}, "
         f"{run['step_duration_s']} s per step"
     )
+    compare = len(runs) > 1
+    series = [
+        ("p50_s", "end-to-end p50", "-o"),
+        ("p99_s", "end-to-end p99", "--o"),
+        ("ttft_p50_s", "time to first token p50", ":s"),
+    ]
+    if not compare:
+        series.append(("ttft_p99_s", "time to first token p99", "--s"))
 
-    measured = [s for s in steps if s["p50_s"] is not None]
-    x = [s["tokens_per_s"] for s in measured]
-    series = [("p50_s", "end-to-end p50", "-o"), ("p99_s", "end-to-end p99", "--o")]
-    if with_ttft:
-        series += [
-            ("ttft_p50_s", "time to first token p50", "-s"),
-            ("ttft_p99_s", "time to first token p99", "--s"),
-        ]
-    for key, label, style in series:
-        points = [(xi, s.get(key)) for xi, s in zip(x, measured, strict=True)]
-        points = [(xi, yi) for xi, yi in points if yi is not None]
-        if points:
-            left.plot(*zip(*points, strict=True), style, label=label)
-    for s in measured:
-        left.annotate(
-            f"{s['offered_rps']:g}/s",
-            (s["tokens_per_s"], s["p99_s"]),
-            textcoords="offset points",
-            xytext=(4, 4),
-            fontsize=8,
+    for index, r in enumerate(runs):
+        colour = f"C{index}" if compare else None
+        measured = [s for s in r.steps if s["p50_s"] is not None]
+        for key, label, style in series:
+            if key.startswith("ttft") and not r.with_ttft:
+                continue
+            points = [(s["tokens_per_s"], s.get(key)) for s in measured]
+            points = [(x, y) for x, y in points if y is not None]
+            if points:
+                name = f"{r.name}: {label}" if compare else label
+                left.plot(*zip(*points, strict=True), style, label=name, color=colour)
+        if not compare:
+            for s in measured:
+                left.annotate(
+                    f"{s['offered_rps']:g}/s",
+                    (s["tokens_per_s"], s["p99_s"]),
+                    textcoords="offset points",
+                    xytext=(4, 4),
+                    fontsize=8,
+                )
+
+        offered = [s["offered_rps"] for s in r.steps]
+        completed = [s["completed_rps"] for s in r.steps]
+        right.plot(
+            offered,
+            completed,
+            "-o",
+            label=r.name if compare else "completed",
+            color=colour,
         )
+        if not compare:
+            for s in r.steps:
+                if s["failed_pct"] or s["dropped"] or s["cut_off"]:
+                    right.annotate(
+                        f"{s['failed_pct']:.0f}% failed, {s['dropped']:.0f} dropped, "
+                        f"{s['cut_off']:.0f} cut off",
+                        (s["offered_rps"], s["completed_rps"]),
+                        textcoords="offset points",
+                        xytext=(4, -12),
+                        fontsize=8,
+                    )
+
     left.set_xlabel("Output tokens per second delivered")
     left.set_ylabel("Latency (s)")
     left.set_yscale("log")
-    left.set_title("Latency against throughput (labels: offered requests/s)")
-    left.grid(True, which="both", alpha=0.3)
-    left.legend()
-
-    offered = [s["offered_rps"] for s in steps]
-    right.plot(
-        offered, offered, ":", color="grey", label="keeping up (completed = offered)"
+    left.set_title(
+        "Latency against throughput"
+        + ("" if compare else " (labels: offered requests/s)")
     )
-    right.plot(offered, [s["completed_rps"] for s in steps], "-o", label="completed")
-    for s in steps:
-        if s["failed_pct"] or s["dropped"] or s["cut_off"]:
-            right.annotate(
-                f"{s['failed_pct']:.0f}% failed, {s['dropped']:.0f} dropped, "
-                f"{s['cut_off']:.0f} cut off",
-                (s["offered_rps"], s["completed_rps"]),
-                textcoords="offset points",
-                xytext=(4, -12),
-                fontsize=8,
-            )
+    left.grid(True, which="both", alpha=0.3)
+    left.legend(fontsize=8 if compare else None)
+
+    all_offered = sorted({s["offered_rps"] for r in runs for s in r.steps})
+    right.plot(
+        all_offered,
+        all_offered,
+        ":",
+        color="grey",
+        label="keeping up (completed = offered)",
+    )
     right.margins(x=0.2)  # Room for the notes beside the last points.
     right.set_xlabel("Offered requests per second")
     right.set_ylabel("Completed requests per second")
@@ -232,7 +277,11 @@ def print_table(steps: list[dict]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--summary", type=Path, default=Path("loadtest/results/summary.json")
+        "--summary",
+        type=Path,
+        action="append",
+        help="a run's results file; give it more than once to compare runs "
+        "(default: loadtest/results/summary.json)",
     )
     parser.add_argument(
         "--out", type=Path, default=Path("docs/images/latency-throughput.png")
@@ -244,16 +293,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.summary.exists():
-        print(f"{args.summary} not found. Run `make loadtest` first.", file=sys.stderr)
-        return 1
-    summary = json.loads(args.summary.read_text())
-    steps = load_steps(summary)
-    with_ttft = not args.no_prometheus and add_ttft(
-        steps, summary, args.prometheus, args.tenant
-    )
-    print_table(steps)
-    draw(steps, summary, args.out, with_ttft)
+    runs = []
+    for path in args.summary or [Path("loadtest/results/summary.json")]:
+        if not path.exists():
+            print(f"{path} not found. Run `make loadtest` first.", file=sys.stderr)
+            return 1
+        summary = json.loads(path.read_text())
+        run = Run(path.stem, summary, load_steps(summary))
+        if not args.no_prometheus:
+            run.with_ttft = add_ttft(run.steps, summary, args.prometheus, args.tenant)
+        print(f"\n{run.name}")
+        print_table(run.steps)
+        runs.append(run)
+    draw(runs, args.out)
     return 0
 
 

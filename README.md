@@ -15,8 +15,8 @@ each layer costs and what it stops.
 
 | Phase | What it proves | State |
 |---|---|---|
-| 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done, pending merge |
-| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, the `make up` stack with a Grafana dashboard, per-tenant API keys and token budgets, and the k6 load test done; the baseline chart (from a laptop run) and batching next |
+| 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done |
+| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | Built: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, the `make up` stack with a Grafana dashboard, per-tenant API keys and token budgets, a fair queue for the model's parallel slots, and the k6 load test. Left: the charts from laptop runs against the real model |
 | 2. Network-ops MCP server | An agent answers questions from live switch data, and cannot change config without approval | Planned |
 | 3. Guardrails and red team | Attack success rate before and after guardrails, mapped to OWASP LLM Top 10 and MITRE ATLAS | Planned |
 | 4. Kubernetes, Cilium, eBPF | A guardrail bypass still cannot exfiltrate data, because the network says no | Planned |
@@ -81,6 +81,16 @@ appear here once it has been run against the real model on a laptop. Why:
 [ADR-005](docs/adr/005-load-testing-with-k6.md). Walkthrough:
 [docs/walkthroughs/phase-1-loadtest.md](docs/walkthroughs/phase-1-loadtest.md).
 
+**Batching and a fair queue**: Ollama batches the requests it runs together
+(`OLLAMA_NUM_PARALLEL` of them, 2 by default), which is where batching
+happens with this model server. The gateway admits that many requests at
+once and queues the rest itself, taking turns between tenants, so one tenant's
+burst delays that tenant rather than everyone. The queue is bounded (503 with
+`Retry-After` past 100 waiting or 60 s), and its depth, wait and rejections
+are on the dashboard. The load test compares 1, 2 and 4 slots on one chart.
+Why: [ADR-006](docs/adr/006-batching-as-parallel-slots-and-a-fair-queue.md).
+Walkthrough: [docs/walkthroughs/phase-1-queue.md](docs/walkthroughs/phase-1-queue.md).
+
 **Supply-chain and secret hygiene** (Phase 0):
 
 - One `uv.lock` for every service; CI fails if it is stale.
@@ -123,6 +133,7 @@ make admin ARGS="set-tenant dev --tokens-per-minute 100000"
 make admin ARGS="create-key dev"   # prints the key once
 make loadtest              # k6 baseline run (needs a key for a load test tenant, see its walkthrough)
 make chart                 # docs/images/latency-throughput.png from that run
+make up OLLAMA_NUM_PARALLEL=4   # batch size; compare runs with RUN=... and make chart RUNS=...
 make down                  # stop; downloaded model, keys and stored data are kept
 ```
 
@@ -149,6 +160,7 @@ tradeoffs and the alternatives considered:
 - [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
 - [ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md): tenant API keys hashed in Redis, and token budgets as a Redis token bucket with reserve-then-settle
 - [ADR-005](docs/adr/005-load-testing-with-k6.md): k6 load test at fixed arrival rates, one steady step per rate; TTFT from the gateway's histogram, not the client
+- [ADR-006](docs/adr/006-batching-as-parallel-slots-and-a-fair-queue.md): batching as Ollama's parallel slots, and a bounded, per-tenant round-robin queue in the gateway
 
 ## Security
 

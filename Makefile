@@ -87,7 +87,8 @@ admin:
 #   make admin ARGS="create-key loadtest"
 #   export MAF_KEY=...   (the key it printed)
 # Settings can be given on the command line and are passed through, e.g.
-#   make loadtest RATES=0.5,1,2 STEP_DURATION=30s
+#   make loadtest RATES=0.5,1,2 STEP_DURATION=30s RUN=parallel-2
+# RUN names the results file (loadtest/results/<RUN>.json, default summary).
 # A full default run takes about 7.5 minutes. --user: write the results file
 # as you, not as k6's container user. Walkthrough: docs/walkthroughs/phase-1-loadtest.md
 loadtest:
@@ -98,5 +99,9 @@ loadtest:
 # docs/images/latency-throughput.png (the one the README shows). Asks
 # Prometheus (localhost:9090) for time to first token, so run it while the
 # stack is still up, about a minute after the load test ends.
+# To compare named runs (make loadtest RUN=parallel-2 ...) on one chart:
+#   make chart RUNS="parallel-1 parallel-2 parallel-4" CHART=ollama-parallel
+RUNS ?= summary
+CHART ?= latency-throughput
 chart:
-	uv run loadtest/chart.py
+	uv run loadtest/chart.py $(foreach run,$(RUNS),--summary loadtest/results/$(run).json) --out docs/images/$(CHART).png
