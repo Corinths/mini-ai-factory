@@ -38,6 +38,17 @@ class ChatMessage(BaseModel):
     content: str
 
 
+class StreamOptions(BaseModel):
+    """Options that apply only when `stream` is true."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Asks the upstream to send one last chunk with token counts. Without it a
+    # streamed answer carries no usage at all, which matters once token budgets
+    # (later in Phase 1) have to charge for streamed answers too.
+    include_usage: bool = False
+
+
 class ChatCompletionRequest(BaseModel):
     """Body of `POST /v1/chat/completions`."""
 
@@ -52,7 +63,10 @@ class ChatCompletionRequest(BaseModel):
     # min_length=1: an empty conversation is a client bug, so reject it here
     # instead of paying for an upstream round trip to get the same error.
     messages: list[ChatMessage] = Field(min_length=1)
+    # true: the answer comes back as server-sent events, one chunk per few
+    # tokens, instead of one JSON body at the end. See main.stream_completion.
     stream: bool = False
+    stream_options: StreamOptions | None = None
     # Optional sampling controls. None means "not sent", so the upstream's own
     # default applies; see `exclude_none=True` where the request is forwarded.
     # The bounds match OpenAI's documented ranges.

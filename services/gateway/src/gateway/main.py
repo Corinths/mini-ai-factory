@@ -27,8 +27,9 @@ from typing import Annotated, Literal
 import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ValidationError
+from starlette.background import BackgroundTask
 
 from gateway.config import Settings, get_settings
 from gateway.schemas import (
@@ -156,16 +157,19 @@ async def healthz() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
-# Documents the error shape for each status in the OpenAPI schema at /docs.
-ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
-    status: {"model": ErrorResponse} for status in (400, 502, 504)
+# Documents each response shape in the OpenAPI schema at /docs. The route
+# returns Response objects directly (JSON or an event stream), so FastAPI cannot
+# infer the 200 schema from the return annotation and is told it here instead.
+OPENAPI_RESPONSES: dict[int | str, dict[str, object]] = {
+    200: {"model": ChatCompletionResponse},
+    **{status: {"model": ErrorResponse} for status in (400, 502, 504)},
 }
 
 
-@app.post("/v1/chat/completions", responses=ERROR_RESPONSES)
+@app.post("/v1/chat/completions", responses=OPENAPI_RESPONSES)
 async def chat_completions(
     body: ChatCompletionRequest, upstream: UpstreamClient
-) -> JSONResponse:
+) -> Response:
     """OpenAI-compatible chat completion, forwarded to the upstream model server.
 
     By the time this function runs, FastAPI has already parsed and validated
@@ -178,22 +182,14 @@ async def chat_completions(
     (e.g. `requests.post`) would freeze every request on this worker for the
     full 20 seconds.
     """
-    if body.stream:
-        # Streaming (server-sent events) is the next slice. Until then, say so
-        # explicitly rather than silently returning a non-streamed answer to a
-        # client that is waiting for an event stream.
-        return error_response(
-            400,
-            "stream=true is not supported yet",
-            "invalid_request_error",
-            "unsupported",
-        )
-
     # model_dump turns the validated model back into JSON-ready data. Only the
     # fields defined in ChatCompletionRequest exist on it, so only those are
     # forwarded. exclude_none leaves out optional fields the client did not set,
     # so the upstream applies its own defaults instead of receiving `null`.
     payload = body.model_dump(exclude_none=True)
+
+    if body.stream:
+        return await stream_completion(payload, upstream)
 
     # Each failure mode maps to a distinct status, so a client (and later a
     # dashboard) can tell "the model is slow" from "the model is down" from
@@ -206,31 +202,12 @@ async def chat_completions(
     try:
         response = await upstream.post("/chat/completions", json=payload)
     except httpx.TimeoutException:
-        return error_response(
-            504, "The model server did not respond in time", "upstream_timeout"
-        )
+        return upstream_timeout_error()
     except httpx.TransportError:
-        return error_response(
-            502, "The model server could not be reached", "upstream_unavailable"
-        )
+        return upstream_unreachable_error()
 
-    if response.status_code >= 500:
-        return error_response(
-            502,
-            f"The model server failed with status {response.status_code}",
-            "upstream_error",
-        )
     if response.status_code >= 400:
-        # Usually the client's fault as the model server sees it: an unknown
-        # model name, or a parameter it rejects. The status is passed through
-        # so the client learns which; the upstream's message is not, because it
-        # can quote the request.
-        return error_response(
-            response.status_code,
-            f"The model server rejected the request with status {response.status_code}",
-            "invalid_request_error",
-            "upstream_rejected",
-        )
+        return upstream_status_error(response.status_code)
 
     # Validate what came back before handing it on. If the upstream returns
     # something that is not a chat completion (a proxy's HTML error page, a
@@ -247,3 +224,143 @@ async def chat_completions(
     # upstream added (allowed by the response model) are kept, and nulls inside
     # `choices` (e.g. `"logprobs": null`) are preserved as sent.
     return JSONResponse(content=completion.model_dump(exclude_unset=True))
+
+
+def upstream_timeout_error() -> JSONResponse:
+    """504: the upstream accepted the connection but did not answer in time."""
+    return error_response(
+        504, "The model server did not respond in time", "upstream_timeout"
+    )
+
+
+def upstream_unreachable_error() -> JSONResponse:
+    """502: the upstream could not be reached at all (not running, DNS, refused)."""
+    return error_response(
+        502, "The model server could not be reached", "upstream_unavailable"
+    )
+
+
+def upstream_status_error(status_code: int) -> JSONResponse:
+    """Map an upstream 4xx/5xx status to the error the client sees.
+
+    5xx: the model server broke, which is not the client's fault, so the client
+    gets 502 Bad Gateway. 4xx: usually the client's fault as the model server
+    sees it (an unknown model name, a parameter it rejects), so the status is
+    passed through and the client learns which. The upstream's own message is
+    never passed on, because it can quote the request.
+    """
+    if status_code >= 500:
+        return error_response(
+            502, f"The model server failed with status {status_code}", "upstream_error"
+        )
+    return error_response(
+        status_code,
+        f"The model server rejected the request with status {status_code}",
+        "invalid_request_error",
+        "upstream_rejected",
+    )
+
+
+def sse_error_event(message: str, error_type: str) -> bytes:
+    """One server-sent event carrying an OpenAI-style error.
+
+    Used when the upstream fails after the stream has started. By then the
+    gateway has already sent `200 OK` and the response headers, and HTTP has
+    no way to change the status mid-body, so the error travels in-band, the
+    way OpenAI's own API reports mid-stream failures. An SSE event is a
+    `data: ...` line followed by a blank line.
+    """
+    body = ErrorResponse(error=ErrorDetail(message=message, type=error_type))
+    return f"data: {body.model_dump_json()}\n\n".encode()
+
+
+async def stream_completion(
+    payload: dict[str, object], upstream: httpx.AsyncClient
+) -> Response:
+    """Relay a streamed completion from the upstream as server-sent events.
+
+    Why streaming exists: a non-streamed answer arrives all at once after the
+    model has generated every token, which on a laptop CPU can be 20+ seconds
+    of nothing. Streaming sends each few tokens as they are generated, so the
+    user sees text within a second or two. That gap, time to first token
+    (TTFT), is one of the latency numbers Phase 1 measures, and it only exists
+    once responses stream.
+
+    The work happens in two steps, and the split is the important design point:
+
+    1. Before returning anything, open the upstream stream and read only its
+       status line and headers. If the upstream is down, times out or rejects
+       the request, the client still gets a proper HTTP error status (502, 504,
+       4xx), exactly as in the non-streamed path.
+    2. Only once the upstream has said 200 does the gateway return a
+       StreamingResponse, which commits to `200 OK` and then forwards bytes as
+       they arrive. From this point an error can only be reported in-band
+       (see sse_error_event).
+
+    Opening the stream inside the generator instead would be simpler, but every
+    failure, even "model server not running", would then arrive as a 200 with
+    an error buried in the body.
+    """
+    # build_request + send(stream=True) instead of `async with upstream.stream()`:
+    # the context-manager form would close the upstream response when this
+    # function returns, before Starlette has read a single byte from it.
+    # Here the response stays open until `relay` (below) closes it.
+    request = upstream.build_request("POST", "/chat/completions", json=payload)
+    try:
+        response = await upstream.send(request, stream=True)
+    except httpx.TimeoutException:
+        return upstream_timeout_error()
+    except httpx.TransportError:
+        return upstream_unreachable_error()
+
+    if response.status_code >= 400:
+        # The body is not needed (it is never passed on), but the response
+        # must still be closed to return its connection to the pool.
+        await response.aclose()
+        return upstream_status_error(response.status_code)
+
+    async def relay() -> AsyncIterator[bytes]:
+        """Forward the upstream's bytes to the client as they arrive.
+
+        aiter_raw yields bytes as they come off the socket, with no buffering
+        or re-parsing, so the gateway adds almost nothing to TTFT. Upstream
+        events are passed through unchanged: they are already in OpenAI's
+        `data: {...}` chunk format, ending with `data: [DONE]`. Later slices
+        that must read the tokens (usage telemetry, Phase 3 output filters)
+        will parse events here instead of passing raw bytes.
+        """
+        try:
+            async for chunk in response.aiter_raw():
+                yield chunk
+        except httpx.TimeoutException:
+            yield sse_error_event(
+                "The model server stopped responding", "upstream_timeout"
+            )
+        except httpx.TransportError:
+            yield sse_error_event(
+                "The model server connection was lost", "upstream_error"
+            )
+        finally:
+            # Runs on normal completion, on error, and when the client hangs
+            # up mid-answer (Starlette then cancels this generator). Closing
+            # the upstream connection is what tells Ollama to stop generating;
+            # without it, an abandoned request keeps burning CPU, and later
+            # GPU time and tenant budget, for an answer nobody will read.
+            await response.aclose()
+
+    return StreamingResponse(
+        relay(),
+        media_type="text/event-stream",
+        headers={
+            # Event streams must not be cached or buffered by anything between
+            # the gateway and the client, or tokens arrive in bursts.
+            # X-Accel-Buffering is the de facto header that tells reverse
+            # proxies such as nginx not to buffer this response.
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+        # Belt and braces: if the client disconnects before the generator ever
+        # starts, its `finally` never runs, so close the upstream response here
+        # too. aclose() is safe to call twice.
+        background=BackgroundTask(response.aclose),
+    )

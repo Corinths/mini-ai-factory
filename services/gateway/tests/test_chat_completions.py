@@ -161,20 +161,6 @@ async def test_validation_errors_do_not_echo_the_prompt(
     assert private_prompt not in response.text
 
 
-@pytest.mark.anyio
-async def test_stream_true_is_rejected_until_streaming_lands(
-    client: httpx.AsyncClient, use_upstream: Callable[[Handler], None]
-) -> None:
-    use_upstream(lambda request: httpx.Response(200, json=UPSTREAM_COMPLETION))
-
-    response = await client.post(
-        "/v1/chat/completions", json=VALID_REQUEST | {"stream": True}
-    )
-
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "unsupported"
-
-
 def raise_timeout(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("model too slow", request=request)
 
@@ -234,3 +220,135 @@ async def test_upstream_error_body_is_not_passed_to_the_client(
 
     assert response.status_code == 400
     assert "Say hello" not in response.text
+
+
+# --- Streaming -------------------------------------------------------------
+
+# What an OpenAI-compatible server sends for a streamed answer: one SSE event
+# per chunk of tokens, then a usage chunk (because include_usage was asked
+# for), then the [DONE] sentinel. Each event is `data: <json>` + blank line.
+SSE_EVENTS = [
+    b'data: {"id":"c1","object":"chat.completion.chunk","choices":'
+    b'[{"index":0,"delta":{"content":"Hel"}}]}\n\n',
+    b'data: {"id":"c1","object":"chat.completion.chunk","choices":'
+    b'[{"index":0,"delta":{"content":"lo!"}}]}\n\n',
+    b'data: {"id":"c1","object":"chat.completion.chunk","choices":[],'
+    b'"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}\n\n',
+    b"data: [DONE]\n\n",
+]
+
+
+class FakeStream(httpx.AsyncByteStream):
+    """An upstream response body that arrives in pieces, like a real stream.
+
+    Records whether the gateway closed it, which is how the tests check that
+    the upstream connection is released (and the model told to stop).
+    `fail_after` makes it raise mid-stream, to simulate the model server
+    dying halfway through an answer.
+    """
+
+    def __init__(self, chunks: list[bytes], fail_after: int | None = None) -> None:
+        self.chunks = chunks
+        self.fail_after = fail_after
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for i, chunk in enumerate(self.chunks):
+            if self.fail_after is not None and i == self.fail_after:
+                raise httpx.RemoteProtocolError("upstream went away")
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def sse_response(stream: FakeStream) -> httpx.Response:
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=stream
+    )
+
+
+@pytest.mark.anyio
+async def test_stream_relays_upstream_events_unchanged(
+    client: httpx.AsyncClient, use_upstream: Callable[[Handler], None]
+) -> None:
+    stream = FakeStream(SSE_EVENTS)
+    sent: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return sse_response(stream)
+
+    use_upstream(upstream)
+    body = VALID_REQUEST | {"stream": True, "stream_options": {"include_usage": True}}
+    response = await client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    # Byte-for-byte the upstream's events, in order.
+    assert response.content == b"".join(SSE_EVENTS)
+    # stream and stream_options were forwarded upstream.
+    forwarded = json.loads(sent[0].content)
+    assert forwarded["stream"] is True
+    assert forwarded["stream_options"] == {"include_usage": True}
+    # The upstream response was closed once the stream finished.
+    assert stream.closed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("handler", "status", "error_type"),
+    [
+        (raise_timeout, 504, "upstream_timeout"),
+        (raise_connect_error, 502, "upstream_unavailable"),
+        (
+            lambda request: httpx.Response(503, text="loading model"),
+            502,
+            "upstream_error",
+        ),
+        (
+            lambda request: httpx.Response(404, json={"error": "nope"}),
+            404,
+            "invalid_request_error",
+        ),
+    ],
+)
+async def test_stream_failures_before_first_byte_are_real_http_errors(
+    client: httpx.AsyncClient,
+    use_upstream: Callable[[Handler], None],
+    handler: Handler,
+    status: int,
+    error_type: str,
+) -> None:
+    # The point of opening the upstream stream before returning: a failure the
+    # gateway can see up front still produces a proper status, not a 200.
+    use_upstream(handler)
+
+    response = await client.post(
+        "/v1/chat/completions", json=VALID_REQUEST | {"stream": True}
+    )
+
+    assert response.status_code == status
+    assert response.json()["error"]["type"] == error_type
+
+
+@pytest.mark.anyio
+async def test_stream_failure_mid_answer_is_reported_in_band(
+    client: httpx.AsyncClient, use_upstream: Callable[[Handler], None]
+) -> None:
+    # Two events arrive, then the upstream dies.
+    stream = FakeStream(SSE_EVENTS, fail_after=2)
+    use_upstream(lambda request: sse_response(stream))
+
+    response = await client.post(
+        "/v1/chat/completions", json=VALID_REQUEST | {"stream": True}
+    )
+
+    # Headers were already sent as 200, so the error arrives as a final event.
+    assert response.status_code == 200
+    events = [e for e in response.content.split(b"\n\n") if e]
+    assert events[:2] == [e.removesuffix(b"\n\n") for e in SSE_EVENTS[:2]]
+    last = json.loads(events[-1].removeprefix(b"data: "))
+    assert last["error"]["type"] == "upstream_error"
+    assert stream.closed
