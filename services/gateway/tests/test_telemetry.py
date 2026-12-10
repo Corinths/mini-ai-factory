@@ -19,6 +19,7 @@ import httpx
 import pytest
 from opentelemetry.trace import SpanKind, StatusCode
 
+from gateway.admission import AdmissionQueue
 from gateway.main import stream_completion
 from gateway.schemas import ChatCompletionRequest
 from gateway.telemetry import ChatCallTelemetry, _carries_output
@@ -299,10 +300,16 @@ async def test_client_disconnect_mid_stream_is_recorded(telemetry: Any) -> None:
         request, provider_name="ollama", server_address="upstream.test", server_port=80
     )
 
-    response = await stream_completion(request.model_dump(), upstream, call)
+    admission = AdmissionQueue(slots=1, max_depth=1, timeout_seconds=1)
+    slot, _ = await admission.acquire(None)
+
+    response = await stream_completion(request.model_dump(), upstream, call, slot)
     body = response.body_iterator  # type: ignore[attr-defined]
     await anext(body)  # The client receives one chunk...
     await body.aclose()  # ...then goes away.
+
+    # The model slot was given back, so the next request is not left waiting.
+    assert admission.in_use == 0
 
     span = telemetry.span("chat qwen2.5:7b")
     assert span.attributes is not None

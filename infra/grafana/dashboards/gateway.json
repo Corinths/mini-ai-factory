@@ -68,7 +68,7 @@
       "id": 2,
       "type": "timeseries",
       "title": "Time to first chunk (streamed calls)",
-      "description": "How long a user waits before any text appears: from the gateway calling the model to the first chunk with output. Includes prompt processing. p99 is the unlucky user.",
+      "description": "How long a user waits before any text appears: from the gateway accepting the request to the first chunk with output. Includes any wait for a model slot (see Time waiting for a model slot) and prompt processing. p99 is the unlucky user.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -174,7 +174,7 @@
       "id": 4,
       "type": "timeseries",
       "title": "Model call duration",
-      "description": "Whole model call, request sent to last byte (gen_ai.client.inference.duration), successful and failed calls together.",
+      "description": "Whole model call, request accepted to last byte (gen_ai.client.inference.duration), including any wait for a model slot; successful and failed calls together.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -288,7 +288,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Model calls per second, by outcome",
-      "description": "Successful calls split by streamed or not; failed calls by error.type (upstream_timeout, upstream_unavailable, upstream_error, upstream_rejected, client_disconnected).",
+      "description": "Successful calls split by streamed or not; failed calls by error.type (upstream_timeout, upstream_unavailable, upstream_error, upstream_rejected, client_disconnected, queue_full, queue_timeout).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -343,18 +343,52 @@
     },
     {
       "id": 7,
-      "type": "text",
-      "title": "Queue depth",
+      "type": "timeseries",
+      "title": "Requests waiting for a model slot, by tenant",
+      "description": "The admission queue's depth (gateway.queue.waiting): requests the gateway is holding because all model slots are busy (ADR-006). Zero most of the time; a line that keeps rising means requests arrive faster than the model finishes them. Empty when the queue is off (GATEWAY_UPSTREAM_MAX_CONCURRENCY=0).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "gridPos": {
         "x": 0,
         "y": 24,
         "w": 8,
         "h": 8
       },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "mode": "markdown",
-        "content": "**Not measured yet.** The gateway has no queue of its own today: every request goes straight to the model server, and Ollama does not expose its internal queue.\n\nThe batching slice adds a queue in the gateway and this panel becomes a graph. Until then, *Requests in flight* is the closest signal.\n\nWhy: `docs/adr/003-telemetry-with-opentelemetry.md`, \"Not done yet\"."
-      }
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (gateway_tenant_id) (gateway_queue_waiting)",
+          "legendFormat": "{{gateway_tenant_id}}",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 8,
@@ -477,6 +511,111 @@
           },
           "expr": "sum by (gateway_tenant_id, gateway_budget_rejection_reason) (rate(gateway_budget_rejections_total[$__rate_interval]))",
           "legendFormat": "{{gateway_tenant_id}} {{gateway_budget_rejection_reason}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Time waiting for a model slot",
+      "description": "How long admitted requests waited in the admission queue (gateway.queue.wait.duration); 0 when a slot was free. Time to first chunk and call duration include this wait; the difference between them and this is the model's own time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(gateway_queue_wait_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(gateway_queue_wait_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p99",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Queue rejections per second, by tenant",
+      "description": "Requests refused with 503 by the admission queue (gateway.queue.rejections): queue_full when too many were already waiting, queue_timeout when one waited too long. Either means the model is overloaded, not that the tenant did anything wrong.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (gateway_tenant_id, gateway_queue_rejection_reason) (rate(gateway_queue_rejections_total[$__rate_interval]))",
+          "legendFormat": "{{gateway_tenant_id}} {{gateway_queue_rejection_reason}}",
           "refId": "A"
         }
       ]

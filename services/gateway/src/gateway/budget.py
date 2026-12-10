@@ -238,7 +238,15 @@ class TokenBudget:
 # Upstream outcomes in which the model never started generating, so nothing
 # was used: the model server was unreachable, refused the request (e.g. an
 # unknown model) or failed outright.
-_NOTHING_GENERATED = {"upstream_unavailable", "upstream_rejected", "upstream_error"}
+_NOTHING_GENERATED = {
+    "upstream_unavailable",
+    "upstream_rejected",
+    "upstream_error",
+    # Turned away by the admission queue (admission.py): never reached the
+    # model at all.
+    "queue_full",
+    "queue_timeout",
+}
 
 
 def tokens_used(reservation: Reservation, call: ChatCallTelemetry) -> int:
@@ -250,7 +258,8 @@ def tokens_used(reservation: Reservation, call: ChatCallTelemetry) -> int:
        or one cut short): the prompt (reported or estimated) plus one token
        per chunk, which is what Ollama sends per chunk.
     3. Nothing was generated because the upstream was unreachable, rejected
-       the request or failed: nothing. The tenant is not charged for the
+       the request or failed, or the request never got a model slot (queue
+       full or wait timed out): nothing. The tenant is not charged for the
        gateway's or model server's failure.
     4. The client hung up before any answer: the prompt estimate. Closing
        the connection stops generation, but the model had started reading.

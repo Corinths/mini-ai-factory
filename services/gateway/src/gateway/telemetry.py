@@ -92,6 +92,12 @@ TENANT_ID = "gateway.tenant.id"
 # Why a request was turned away by its budget: "rate_limited" (try again
 # later) or "request_too_large" (it can never fit). See budget.py.
 BUDGET_REJECTION_REASON = "gateway.budget.rejection_reason"
+# Why a request was turned away by the admission queue (admission.py):
+# "queue_full" or "queue_timeout".
+QUEUE_REJECTION_REASON = "gateway.queue.rejection_reason"
+# Seconds a call waited in the admission queue for a model slot. A span
+# attribute, so one slow trace shows how much of its time was queueing.
+QUEUE_WAIT = "gateway.queue.wait"
 
 # The only operation this gateway performs today. Embeddings or tool calls
 # would add others.
@@ -166,6 +172,26 @@ _input_tokens_total = _meter.create_counter(
     "gen_ai.client.inference.usage.input_tokens",
     unit="{token}",
     description="Input tokens, summed. Its rate is prompt-processing throughput.",
+)
+# The admission queue (admission.py, ADR-006). Waiting requests is an
+# UpDownCounter: it goes up when a request starts waiting and down when it
+# leaves, so its current value is the queue depth, per tenant.
+_queue_waiting = _meter.create_up_down_counter(
+    "gateway.queue.waiting",
+    unit="{request}",
+    description="Requests waiting in the admission queue for a model slot",
+)
+_queue_wait = _meter.create_histogram(
+    "gateway.queue.wait.duration",
+    unit="s",
+    description="Time admitted requests waited for a model slot (0 if none).",
+    explicit_bucket_boundaries_advisory=DURATION_BUCKETS_SECONDS,
+)
+_queue_rejections = _meter.create_counter(
+    "gateway.queue.rejections",
+    unit="{request}",
+    description="Requests turned away with 503 because the admission queue "
+    "was full or the wait timed out",
 )
 _budget_rejections = _meter.create_counter(
     "gateway.budget.rejections",
@@ -247,7 +273,10 @@ class ChatCallTelemetry:
 
     Lifecycle, as used by `main.chat_completions`:
 
-    1. Created just before the upstream call. Starts the span and the clock.
+    1. Created once the request is validated and within budget, before it
+       waits for a model slot (admission.py). Starts the span and the clock,
+       so duration and time to first chunk include any queueing:
+       `record_queue_wait()` says how much.
     2. `activate()` around the upstream request, so the httpx client span
        becomes a child of this span.
     3. As the answer arrives: `record_completion()` for a JSON answer, or
@@ -328,6 +357,18 @@ class ChatCallTelemetry:
         because leaving the block is not the end of the call.
         """
         return trace.use_span(self._span, end_on_exit=False)
+
+    def record_queue_wait(self, seconds: float) -> None:
+        """How long the call waited for a model slot (admission.py).
+
+        The call's clock started before the wait, so its duration and time to
+        first chunk include queueing: they are what the client experienced.
+        This attribute and the queue wait histogram say how much of that was
+        waiting rather than generating.
+        """
+        self._span.set_attribute(QUEUE_WAIT, seconds)
+        tenant = self._metric_attributes.get(TENANT_ID)
+        _queue_wait.record(seconds, _tenant_attributes(tenant))
 
     def record_completion(self, completion: ChatCompletionResponse) -> None:
         """Take what telemetry needs from a non-streamed answer."""
@@ -492,3 +533,19 @@ def record_budget_rejection(tenant_id: str, reason: str) -> None:
     them. Attributes: the tenant and the reason, both bounded sets.
     """
     _budget_rejections.add(1, {TENANT_ID: tenant_id, BUDGET_REJECTION_REASON: reason})
+
+
+def _tenant_attributes(tenant_id: str | None) -> dict[str, str]:
+    return {TENANT_ID: tenant_id} if tenant_id else {}
+
+
+def queue_waiting_changed(tenant_id: str | None, delta: int) -> None:
+    """A request started (+1) or stopped (-1) waiting in the admission queue."""
+    _queue_waiting.add(delta, _tenant_attributes(tenant_id))
+
+
+def record_queue_rejection(tenant_id: str | None, reason: str) -> None:
+    """Count one request refused by the admission queue (admission.py)."""
+    _queue_rejections.add(
+        1, {**_tenant_attributes(tenant_id), QUEUE_REJECTION_REASON: reason}
+    )

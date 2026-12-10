@@ -67,7 +67,7 @@ step 1: 0.25 req/s for 60 s │ gap 30 s │ step 2: 0.5 req/s for 60 s │ gap 
    (`chat_ok_duration`), output tokens, the failure rate, and how many
    requests were dropped or cut off.
 5. **At the end** k6 prints a per-step table and writes everything to
-   `loadtest/results/summary.json`.
+   `loadtest/results/summary.json` (or `<RUN>.json` for a named run).
 6. **`make chart`** reads that file, asks Prometheus for the gateway's time to
    first token over each step's time window, prints a table and draws
    `docs/images/latency-throughput.png`.
@@ -189,6 +189,7 @@ All optional except `MAF_KEY`; pass them to `make loadtest` as shown above.
 | `MAX_TOKENS` | `128` | Output cap per request. Keep it the same between runs you compare. |
 | `STREAM` | `true` | `false` sends non-streamed requests (no TTFT). |
 | `MODEL` | `qwen2.5:0.5b` | The model name sent to the gateway. |
+| `RUN` | `summary` | Names the results file, `loadtest/results/<RUN>.json`, so runs can be compared (`make chart RUNS="a b"`; see the [queue walkthrough](phase-1-queue.md)). |
 
 ## Security notes
 
@@ -217,9 +218,9 @@ Not checked (needs your laptop, step 5 above): real latencies and the knee,
 Ollama under concurrent requests, its usage chunk on every stream, and the
 published chart.
 
-## Next slice (roadmap Phase 1, step 7)
+## Next slice (roadmap Phase 1, step 7): done
 
-**Batching experiment.** The roadmap leaves the batching design and its
-analysis to you. With this baseline in place, a batching change can be judged
-by running the same test with the same settings and putting both curves on
-one chart.
+**Batching experiment:** done, see the [queue walkthrough](phase-1-queue.md).
+Runs can now be named (`RUN=parallel-2`) and drawn together
+(`make chart RUNS="parallel-1 parallel-2" CHART=name`), which is how that
+experiment compares batch sizes against this baseline.

@@ -98,6 +98,13 @@ about the code, for the threat model above to build on.
   passed to k6 as `MAF_KEY` and only placed in request headers; k6's
   `--http-debug=full` would print it, so it is not used. On anything shared,
   revoke the load test key after each run.
+- The admission queue (ADR-006) bounds what overload costs the gateway: at
+  most `GATEWAY_QUEUE_MAX_DEPTH` (100) requests wait, each for at most
+  `GATEWAY_QUEUE_TIMEOUT_SECONDS` (60); past that, requests get 503 at once
+  and are charged nothing. Tenants take turns for the model, so a flooding
+  tenant mostly delays itself. Known gap: the depth limit is shared, so one
+  tenant can fill it and others' new requests get 503 until it drains; a
+  per-tenant limit is the fix if that matters.
 
 ## Reporting a vulnerability
 

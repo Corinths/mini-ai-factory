@@ -105,6 +105,24 @@ class Settings(BaseSettings):
     # have afforded. 512 is a typical chat answer's upper end. See budget.py.
     budget_default_completion_tokens: int = Field(default=512, gt=0)
 
+    # The admission queue in front of the model server (admission.py,
+    # ADR-006). How many requests may be at the model server at once: set it
+    # to the server's own parallelism (OLLAMA_NUM_PARALLEL for Ollama), so the
+    # gateway's queue, which is fair between tenants, is the one requests
+    # wait in, and Ollama's first-come-first-served one stays empty.
+    # 0 turns the queue off: every request goes straight through, as before.
+    upstream_max_concurrency: int = Field(default=0, ge=0)
+
+    # Requests allowed to wait at once, over all tenants. One more gets 503
+    # right away. Bounds the gateway's memory and open connections under a
+    # flood. 0 means "never wait": busy means 503.
+    queue_max_depth: int = Field(default=100, ge=0)
+
+    # How long a request may wait for a slot before it gets 503. Below the
+    # 120 s upstream timeout, so a request does not spend its whole time
+    # budget queueing and then start a model call nobody will wait for.
+    queue_timeout_seconds: float = Field(default=60.0, gt=0)
+
     @model_validator(mode="after")
     def _api_keys_need_redis(self) -> Self:
         # Checked at startup, like every other setting: an api_key gateway

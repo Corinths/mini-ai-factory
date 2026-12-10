@@ -7,7 +7,8 @@ then returns the upstream's answer. It is a validating proxy that also
 measures every call (traces and metrics, see telemetry.py) and charges it to
 the calling tenant's token budget (tenants.py, budget.py). Each slice adds one
 concern at this choke point instead of inside every client: telemetry, keys
-and budgets, then batching and guardrails.
+and budgets, a fair queue for the model's slots (admission.py), then
+guardrails.
 
 Request path for `POST /v1/chat/completions`:
 
@@ -16,18 +17,21 @@ Request path for `POST /v1/chat/completions`:
            -> chat_completions() -> budget.reserve: estimated cost taken
               from the tenant's bucket (429 if it does not fit)
            -> ChatCallTelemetry starts a span and clock
+           -> admission.acquire: wait for a model slot, taking turns
+              between tenants (503 if the queue is full or too slow)
            -> shared httpx.AsyncClient
            -> upstream POST {upstream_base_url}/chat/completions
            -> upstream JSON validated (schemas.ChatCompletionResponse)
-           -> span ended, metrics recorded -> client
+           -> span ended, metrics recorded, slot released -> client
            -> after the response: budget.settle charges the real cost
 
 Run locally with `uv run uvicorn gateway.main:app --reload` (with Ollama
 running; see docs/walkthroughs/phase-1-gateway.md). Interactive API docs are
 then at http://127.0.0.1:8000/docs.
 Rationale: docs/adr/002-gateway-proxies-openai-compatible-upstream.md
-(the proxy), docs/adr/003-telemetry-with-opentelemetry.md (telemetry) and
-docs/adr/004-tenant-keys-and-token-budgets-in-redis.md (keys and budgets).
+(the proxy), docs/adr/003-telemetry-with-opentelemetry.md (telemetry),
+docs/adr/004-tenant-keys-and-token-budgets-in-redis.md (keys and budgets),
+and docs/adr/006-batching-as-parallel-slots-and-a-fair-queue.md (the queue).
 """
 
 from collections.abc import AsyncIterator, MutableMapping
@@ -43,6 +47,7 @@ from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from pydantic import BaseModel, ValidationError
 from starlette.background import BackgroundTask, BackgroundTasks
 
+from gateway.admission import AdmissionQueue, Slot
 from gateway.budget import (
     Reservation,
     TokenBudget,
@@ -127,6 +132,15 @@ def build_redis_client(settings: Settings) -> redis.Redis | None:
     )
 
 
+def build_admission_queue(settings: Settings) -> AdmissionQueue:
+    """The process's one admission queue (admission.py). Off when the limit is 0."""
+    return AdmissionQueue(
+        slots=settings.upstream_max_concurrency,
+        max_depth=settings.queue_max_depth,
+        timeout_seconds=settings.queue_timeout_seconds,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Startup and shutdown for the whole process.
@@ -144,6 +158,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     shutdown_telemetry = configure_telemetry(settings)
     app.state.upstream = build_upstream_client(settings)
     app.state.redis = build_redis_client(settings)
+    app.state.admission = build_admission_queue(settings)
     try:
         yield
     finally:
@@ -203,6 +218,16 @@ def get_upstream(request: Request) -> httpx.AsyncClient:
     return request.app.state.upstream
 
 
+# Used when the app runs without its lifespan (tests that do not set one up):
+# no limit, so requests go straight through.
+_NO_QUEUE = AdmissionQueue(slots=0, max_depth=0, timeout_seconds=1)
+
+
+def get_admission(request: Request) -> AdmissionQueue:
+    """FastAPI dependency: the shared admission queue (tests replace it)."""
+    return getattr(request.app.state, "admission", _NO_QUEUE)
+
+
 # `Annotated[..., Depends(...)]` is FastAPI's recommended form: the type checker
 # sees an httpx.AsyncClient, and FastAPI sees how to provide it.
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream)]
@@ -212,6 +237,7 @@ GatewaySettings = Annotated[Settings, Depends(get_settings)]
 # budget lives in. See tenants.py.
 CurrentTenant = Annotated[Tenant | None, Depends(current_tenant)]
 RedisClient = Annotated[redis.Redis | None, Depends(get_redis)]
+Admission = Annotated[AdmissionQueue, Depends(get_admission)]
 
 
 def error_response(
@@ -305,6 +331,7 @@ async def chat_completions(
     settings: GatewaySettings,
     tenant: CurrentTenant,
     redis_client: RedisClient,
+    admission: Admission,
 ) -> Response:
     """OpenAI-compatible chat completion, forwarded to the upstream model server.
 
@@ -358,21 +385,49 @@ async def chat_completions(
         tenant_id=tenant.id if tenant is not None else None,
     )
 
-    # Safety net: if anything below raises an exception nobody anticipated
-    # (a bug), the call is still ended, with the exception's class name as
-    # its error type, as the conventions suggest. Without this the span would
-    # never end, and so never be exported. end() ignores a second call, so
-    # the paths that already ended the call are unaffected.
-    # If a bug raises here, the reservation is not settled: the tenant stays
-    # charged the estimate for that call, the conservative side to err on.
+    # Wait for a model slot (admission.py). The call's clock is already
+    # running, so its duration and TTFT include the wait, as the client
+    # experiences it. A request the queue turns away (full, or waited too
+    # long) gets 503 and is charged nothing; it still passes through the
+    # budget code below, so its reservation is refunded.
     try:
-        if body.stream:
-            response = await stream_completion(payload, upstream, call)
-        else:
-            response = await complete(payload, upstream, call)
-    except Exception as exc:
-        call.end(error_type=type(exc).__qualname__)
+        slot, waited = await admission.acquire(call_tenant_id(tenant))
+    except GatewayError as exc:
+        call.end(error_type=exc.code)
+        response: Response = error_response(
+            exc.status_code, exc.message, exc.error_type, exc.code, exc.headers
+        )
+    except BaseException:
+        # The client hung up while waiting (CancelledError) or a bug: the
+        # call ends; nothing reached the model.
+        call.end(error_type="client_disconnected")
         raise
+    else:
+        call.record_queue_wait(waited)
+        # Safety net: if anything below raises an exception nobody anticipated
+        # (a bug), the call is still ended, with the exception's class name as
+        # its error type, as the conventions suggest, and the model slot is
+        # given back. Without this the span would never end, and so never be
+        # exported. end() and release() ignore a second call, so the paths
+        # that already ended the call are unaffected.
+        # If a bug raises here, the reservation is not settled: the tenant
+        # stays charged the estimate for that call, the conservative side to
+        # err on.
+        try:
+            if body.stream:
+                # The slot stays taken until the stream ends: the model is
+                # busy for as long as it is generating (stream_completion
+                # releases it).
+                response = await stream_completion(payload, upstream, call, slot)
+            else:
+                try:
+                    response = await complete(payload, upstream, call)
+                finally:
+                    slot.release()
+        except Exception as exc:
+            slot.release()
+            call.end(error_type=type(exc).__qualname__)
+            raise
 
     if budget is not None and reservation is not None:
         # Tell the client where its budget stands, in OpenAI's header names.
@@ -392,6 +447,11 @@ async def chat_completions(
         tasks.add_task(settle_call, budget, reservation, call)
         response.background = tasks
     return response
+
+
+def call_tenant_id(tenant: Tenant | None) -> str | None:
+    """The tenant id the admission queue keys its lines on (None: keys off)."""
+    return tenant.id if tenant is not None else None
 
 
 async def settle_call(
@@ -508,7 +568,10 @@ def sse_error_event(message: str, error_type: str) -> bytes:
 
 
 async def stream_completion(
-    payload: dict[str, object], upstream: httpx.AsyncClient, call: ChatCallTelemetry
+    payload: dict[str, object],
+    upstream: httpx.AsyncClient,
+    call: ChatCallTelemetry,
+    slot: Slot,
 ) -> Response:
     """Relay a streamed completion from the upstream as server-sent events.
 
@@ -543,13 +606,16 @@ async def stream_completion(
         with call.activate():
             response = await upstream.send(request, stream=True)
     except httpx.TimeoutException:
+        slot.release()
         call.end(error_type="upstream_timeout")
         return upstream_timeout_error()
     except httpx.TransportError:
+        slot.release()
         call.end(error_type="upstream_unavailable")
         return upstream_unreachable_error()
 
     if response.status_code >= 400:
+        slot.release()
         # The body is not needed (it is never passed on), but the response
         # must still be closed to return its connection to the pool.
         await response.aclose()
@@ -606,11 +672,14 @@ async def stream_completion(
             # without it, an abandoned request keeps burning CPU, and later
             # GPU time and tenant budget, for an answer nobody will read.
             await response.aclose()
+            # The model has stopped working on this request: its slot is free.
+            slot.release()
             call.end(error_type=outcome)
 
     async def close_if_never_started() -> None:
         """Runs after the response, however it ended (see `background` below)."""
         await response.aclose()
+        slot.release()
         # A no-op if relay() already ended the call, which is the usual case.
         # It only takes effect when the client left before relay() ever ran.
         call.end(error_type="client_disconnected")

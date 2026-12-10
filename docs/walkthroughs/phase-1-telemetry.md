@@ -400,8 +400,9 @@ Not checked, because the environment could not download a model:
    done, see the [budgets walkthrough](phase-1-budgets.md). The gateway does
    not set `include_usage` itself; streams without it are charged an
    estimate (ADR-004 §4).
-2. **Batching experiment:** a queue in the gateway, which brings the
-   queue-depth metric and panel.
+2. **Batching experiment:** done, see the
+   [queue walkthrough](phase-1-queue.md). The gateway's fair queue brought
+   the queue-depth metric and panels.
 3. **k6 load test,** whose latency/throughput chart is the Phase 1 gate:
    done, see the [load test walkthrough](phase-1-loadtest.md). Its chart
    takes time to first token from the histogram above.

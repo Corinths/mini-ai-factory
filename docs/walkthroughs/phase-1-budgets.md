@@ -281,9 +281,9 @@ Not checked (needs your laptop, step 4 above):
 
 ## Next slices (roadmap Phase 1, steps 7 and 8)
 
-1. **Batching experiment:** a queue in the gateway, which brings the
-   queue-depth metric and panel. The roadmap leaves the batching design and
-   its analysis to you.
+1. **Batching experiment:** done, see the
+   [queue walkthrough](phase-1-queue.md). Requests the queue turns away are
+   charged nothing.
 2. **k6 load test,** whose latency/throughput chart is the Phase 1 gate: done,
    see [phase-1-loadtest.md](phase-1-loadtest.md). It runs as its own tenant
    with a budget large enough never to throttle the test.
