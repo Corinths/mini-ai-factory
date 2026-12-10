@@ -21,7 +21,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from gateway.main import stream_completion
 from gateway.schemas import ChatCompletionRequest
-from gateway.telemetry import ChatCallTelemetry
+from gateway.telemetry import ChatCallTelemetry, _carries_output
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -55,7 +55,10 @@ def sse(event: dict[str, Any] | str) -> bytes:
     return f"data: {data}\n\n".encode()
 
 
-def chunk(content: str, finish_reason: str | None = None) -> bytes:
+def chunk(
+    content: str, finish_reason: str | None = None, role: str | None = None
+) -> bytes:
+    delta = {"content": content} | ({"role": role} if role else {})
     return sse(
         {
             "id": "c1",
@@ -64,7 +67,7 @@ def chunk(content: str, finish_reason: str | None = None) -> bytes:
             "choices": [
                 {
                     "index": 0,
-                    "delta": {"content": content},
+                    "delta": delta,
                     "finish_reason": finish_reason,
                 }
             ],
@@ -72,10 +75,14 @@ def chunk(content: str, finish_reason: str | None = None) -> bytes:
     )
 
 
+# Shaped like a real OpenAI-compatible stream: an opening role-only event with
+# no text, three events of text, and a closing event with only finish_reason.
 STREAM = [
+    chunk("", role="assistant"),
     chunk("Noted "),
     chunk("your "),
-    chunk("PIN", finish_reason="stop"),
+    chunk("PIN"),
+    chunk("", finish_reason="stop"),
     # Usage-only chunk (sent because include_usage was asked for): no choices.
     sse({"id": "c1", "object": "chat.completion.chunk", "choices": [],
          "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}}),
@@ -183,9 +190,10 @@ async def test_streamed_call_records_chunk_timings_and_tokens(
     # Telemetry must not alter what the client receives.
     assert response.content == b"".join(STREAM)
 
-    # Three content chunks: the first gives one time-to-first-chunk sample,
-    # the other two give one time-per-chunk sample each. The usage-only chunk
-    # and [DONE] are not chunks of the answer and are not timed.
+    # Three events carry text: the first gives one time-to-first-chunk sample,
+    # the other two give one time-per-chunk sample each. The role-only opening
+    # event, the empty closing event, the usage-only event and [DONE] carry no
+    # output, so per the conventions' chunk definition they are not timed.
     [first] = telemetry.points("gen_ai.client.inference.time_to_first_chunk")
     [per_chunk] = telemetry.points("gen_ai.client.inference.time_per_output_chunk")
     assert first.count == 1
@@ -349,3 +357,26 @@ async def test_health_checks_are_not_traced(
 
     assert response.status_code == 200
     assert telemetry.spans() == []
+
+
+@pytest.mark.parametrize(
+    ("delta", "is_chunk"),
+    [
+        ({"content": "Hi"}, True),
+        ({"reasoning_content": "Let me think"}, True),
+        ({"reasoning": "Let me think"}, True),
+        ({"refusal": "I can't help with that"}, True),
+        ({"tool_calls": [{"index": 0, "function": {"name": "f"}}]}, True),
+        ({"role": "assistant", "content": ""}, False),
+        ({"content": None}, False),
+        ({}, False),
+        ({"tool_calls": []}, False),
+    ],
+)
+def test_only_events_with_new_output_count_as_chunks(
+    delta: dict[str, Any], is_chunk: bool
+) -> None:
+    """The conventions' definition of a chunk: new, non-empty output only."""
+    assert _carries_output({"index": 0, "delta": delta}) is is_chunk
+    assert _carries_output("not a choice") is False
+    assert _carries_output({"index": 0, "delta": "not a dict"}) is False

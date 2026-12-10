@@ -96,8 +96,9 @@ CHAT = "chat"
 # boundaries decide how precise p50/p99 can be: a p99 that falls in the
 # 30-60 s bucket can only be reported as "somewhere between 30 and 60".
 #
-# Durations: the GenAI conventions' recommended boundaries (10 ms to 60 s,
-# roughly doubling), plus one bucket at 120 s. The extra bucket is a
+# Durations: the GenAI conventions' recommended boundaries (10 ms to 60 s, in
+# 1-2.5-5 steps, the same list for all three duration metrics), plus one
+# bucket at 120 s. The extra bucket is a
 # deliberate deviation: on a laptop CPU, a long answer really does take 60 to
 # 120 s (120 s is the gateway's upstream timeout), and without it all of those
 # would land in the open-ended "above 60 s" bucket and be indistinguishable.
@@ -321,19 +322,28 @@ class ChatCallTelemetry:
     def record_stream_event(self, event: dict[str, Any]) -> None:
         """Take what telemetry needs from one parsed SSE event.
 
-        Timing: an event with at least one choice is a chunk of the answer.
-        The first one gives time to first chunk; each later one gives the
-        time since the previous chunk. With Ollama each chunk is usually one
-        token, so this is effectively time per output token, the "decode
+        Timing: an event counts as a chunk of the answer only if it carries
+        new, non-empty output (see `_carries_output`). That is the
+        conventions' definition, and it matters in practice: servers open a
+        stream with a role-only event (`{"role": "assistant", "content": ""}`)
+        and close it with an empty one that only carries `finish_reason`.
+        Timing those would make time to first chunk look faster than any
+        user experienced it, and add a fake near-zero "chunk" at the end.
+        The first real chunk gives time to first chunk; each later one gives
+        the time since the previous chunk. With Ollama each chunk is usually
+        one token, so this is effectively time per output token, the "decode
         speed" that, with time to first chunk, describes inference latency.
-        The final usage-only event (empty `choices`) is not a chunk of the
-        answer and is not timed.
 
         Values are read defensively (`.get`, type checks): the events were not
         validated, and malformed telemetry input must never break the stream.
         """
         choices = event.get("choices")
-        if isinstance(choices, list) and choices:
+        if not isinstance(choices, list):
+            choices = []
+        # Finish reasons come on the closing event, which is not a chunk, so
+        # they are read from every event, not only from timed ones.
+        self._add_finish_reasons(choices)
+        if any(_carries_output(choice) for choice in choices):
             now = time.perf_counter()
             if self._last_chunk_at is None:
                 _time_to_first_chunk.record(now - self._start, self._metric_attributes)
@@ -342,7 +352,6 @@ class ChatCallTelemetry:
                     now - self._last_chunk_at, self._metric_attributes
                 )
             self._last_chunk_at = now
-            self._add_finish_reasons(choices)
 
         model = event.get("model")
         if isinstance(model, str):
@@ -408,3 +417,23 @@ class ChatCallTelemetry:
                 reason = choice.get("finish_reason")
                 if isinstance(reason, str):
                     self._finish_reasons.append(reason)
+
+
+# Fields of a streamed `delta` that hold output, per the conventions' chunk
+# definition: text, a refusal, reasoning (Ollama and vLLM name it
+# `reasoning_content` or `reasoning`), or tool calls. Anything else (role,
+# empty strings, finish_reason, usage) is bookkeeping, not output.
+_OUTPUT_TEXT_FIELDS = ("content", "refusal", "reasoning_content", "reasoning")
+
+
+def _carries_output(choice: object) -> bool:
+    """True if one streamed choice carries new, non-empty output."""
+    if not isinstance(choice, dict):
+        return False
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return False
+    if any(isinstance(delta.get(f), str) and delta.get(f) for f in _OUTPUT_TEXT_FIELDS):
+        return True
+    tool_calls = delta.get("tool_calls")
+    return isinstance(tool_calls, list) and bool(tool_calls)
