@@ -56,3 +56,62 @@ jobs:
 
       - name: Test
         run: make test
+
+  # Layer 2 of the secret-scanning design (docs/adr/001-secret-scanning-and-commit-hooks.md §6).
+  # The pre-commit hook (layer 1) only runs on machines where `make setup` was
+  # run, and anyone can skip it with `git commit --no-verify`. This job repeats
+  # the scan where it cannot be skipped, and over every commit in the PR, not
+  # only the final files: a secret added in one commit and deleted in the next
+  # still lives in the PR's history, which GitHub keeps forever.
+  # Runs in parallel with lint-and-test; both must pass.
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # One place to bump the scanner. Keep in step with the gitleaks `rev` in
+      # .pre-commit-config.yaml so the hook and CI apply the same rules.
+      GITLEAKS_VERSION: "8.30.1"
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, copied from the release's
+      # checksums file and verified against a fresh download when this was
+      # written. It lives here, not fetched at run time: a checksum downloaded
+      # from the same release page as the binary could be swapped along with it,
+      # so it would prove nothing. Bumping the version means updating this too.
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The default is a one-commit shallow clone, which has no history to
+          # scan. 0 fetches all of it so the base..head range below exists.
+          fetch-depth: 0
+
+      # A pinned binary checked against a committed checksum, instead of
+      # gitleaks/gitleaks-action: no extra third-party action to trust, and no
+      # license key (the action needs one for organization-owned repos).
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          # `sha256sum --check` exits non-zero on a mismatch, and `set -e`
+          # stops the job before the unverified binary is ever run.
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum --check --strict
+          tar -xzf "$tarball" gitleaks
+          ./gitleaks version
+
+      # The SHAs reach the shell through env vars, not by pasting `${{ }}`
+      # straight into the script. For commit SHAs it makes no difference, but
+      # it is the habit that prevents script injection when a value can be
+      # attacker-controlled (a PR title or branch name, for example).
+      - name: Scan every commit in the PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # `git log BASE..HEAD` = commits reachable from the PR head but not
+          # from the base branch, i.e. exactly the commits this PR adds.
+          # --redact keeps any finding out of the log: on a public repo, CI
+          # logs are public, and printing the secret would publish it.
+          ./gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
