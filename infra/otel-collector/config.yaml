@@ -1,0 +1,66 @@
+# OpenTelemetry Collector: the one place the gateway (and later services)
+# send telemetry to. It receives OTLP, then routes metrics to Prometheus and
+# traces to Tempo. The services never know which backends exist, so adding
+# Splunk or swapping Tempo is a change here, not in their code.
+# Rationale: docs/adr/003-telemetry-with-opentelemetry.md §2.
+#
+# A collector config has four parts, wired together under `service`:
+#   receivers  -> how data gets in
+#   processors -> what happens to it on the way through
+#   exporters  -> where it goes
+#   pipelines  -> which receivers, processors and exporters each signal uses
+
+receivers:
+  otlp:
+    protocols:
+      # OTLP over HTTP on the standard port 4318, which is what the gateway's
+      # exporter speaks. 0.0.0.0 so other containers can reach it; the port
+      # is not published to the laptop (docker-compose.yml).
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Refuse data when the collector's memory use nears its limit, instead of
+  # being killed by the container runtime and losing everything buffered.
+  # Must be the first processor in each pipeline.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  # Group data into larger requests to the backends: fewer, bigger writes.
+  batch: {}
+
+# Component ids are "type/name": the type says what it is (otlp_http is the
+# OTLP-over-HTTP exporter; collector 0.166 renamed the older "otlphttp" and
+# "otlp"), the part after the slash is our label for this instance.
+exporters:
+  # Metrics: Prometheus 3 accepts OTLP directly (enabled by a flag in
+  # docker-compose.yml) and translates names, e.g.
+  # gen_ai.client.inference.duration (unit s) becomes
+  # gen_ai_client_inference_duration_seconds_bucket / _sum / _count.
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+  # Traces: Tempo's own OTLP gRPC receiver. Plain text inside the compose
+  # network, hence insecure; nothing here is reachable from outside.
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+
+extensions:
+  # GET :13133/ answers 200 when the collector is up; compose's healthcheck
+  # is not used for it (the image has no shell), but it helps debugging.
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/prometheus]

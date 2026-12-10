@@ -1,0 +1,165 @@
+# The whole Phase 1 stack on one laptop: the model, the gateway, and the
+# telemetry pipeline that measures it.
+#
+#   make up     # build the gateway image and start everything
+#   make down   # stop everything (downloaded models and stored data are kept)
+#
+# What talks to what:
+#
+#   you --> gateway:8000 --> ollama:11434            (requests and answers)
+#             |
+#             +--OTLP--> otel-collector --> prometheus:9090   (metrics)
+#                                      \--> tempo:3200        (traces)
+#                                              ^
+#                       grafana:3000 ----------+  (dashboards read both)
+#
+# Every published port is bound to 127.0.0.1, so nothing here is reachable
+# from other machines on your network. Inside the stack, services reach each
+# other by service name (http://ollama:11434) on compose's private network.
+# Walkthrough: docs/walkthroughs/phase-1-telemetry.md
+
+# Fixed project name, so `docker compose -f infra/docker-compose.yml` works
+# from any directory and containers are named mini-ai-factory-<service>-1.
+name: mini-ai-factory
+
+services:
+  # --- The model server ------------------------------------------------------
+
+  ollama:
+    # Exact version, not `latest`: a new Ollama can change model behaviour or
+    # the API, and a stack that changes by itself cannot be compared run to
+    # run. Bump deliberately.
+    image: ollama/ollama:0.40.21
+    volumes:
+      # Models are several GB; keep them in a named volume so `make down` and
+      # image upgrades do not throw them away.
+      - ollama-models:/root/.ollama
+    ports:
+      # Published so you can also use the `ollama` CLI from the laptop.
+      - "127.0.0.1:11434:11434"
+    healthcheck:
+      # `ollama list` succeeds once the server answers.
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot job: downloads the model into the ollama volume, then exits.
+  # The first run downloads it (qwen2.5:0.5b is about 400 MB); later runs find
+  # it already there and finish in a second. Follow progress with
+  #   docker compose -f infra/docker-compose.yml logs -f model-pull
+  model-pull:
+    image: ollama/ollama:0.40.21
+    # The image's entrypoint is the `ollama` CLI; OLLAMA_HOST points it at the
+    # server container instead of starting a second server here.
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["pull", "${OLLAMA_MODEL:-qwen2.5:0.5b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  # --- The gateway (services/gateway) ---------------------------------------
+
+  gateway:
+    build:
+      # Built from the repository root: the Dockerfile needs uv.lock and the
+      # workspace pyproject.toml, which live there.
+      context: ..
+      dockerfile: services/gateway/Dockerfile
+    image: mini-ai-factory/gateway:dev
+    environment:
+      # The same settings as .env.example, with service names for hosts.
+      GATEWAY_UPSTREAM_BASE_URL: http://ollama:11434/v1
+      # Setting this turns telemetry on (ADR-003 §2).
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      # Push metrics every 15 s instead of the SDK's default 60 s, so the
+      # dashboard reacts while you test.
+      OTEL_METRIC_EXPORT_INTERVAL: "15000"
+      # Labels every span and metric with where it ran. Later phases run the
+      # same gateway in Kubernetes with a different value.
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=local
+      # The httpx instrumentation still uses the old HTTP names by default
+      # (http.client.duration in ms, http.url). "http" switches it to the
+      # stable ones (http.client.request.duration in s, url.full), which is
+      # what FastAPI's server side already uses.
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      ollama:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  # --- Telemetry pipeline -----------------------------------------------------
+
+  otel-collector:
+    # The "contrib" distribution: the core collector plus community
+    # components. Only core components are used today; contrib is the one
+    # with the Splunk exporter the plan mentions for later.
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - prometheus
+      - tempo
+    # No published ports: only containers in this stack send to it.
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      # Accept metrics pushed over OTLP at /api/v1/otlp (from the collector).
+      - --web.enable-otlp-receiver
+      # Keep a week of metrics on a laptop; older data is deleted.
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      # Published so you can try queries at http://localhost:9090.
+      - "127.0.0.1:9090:9090"
+
+  tempo:
+    image: grafana/tempo:2.10.10
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    # No published ports: Grafana is how you look at traces.
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      # Open the dashboards without logging in, read-only. Safe only because
+      # the port is bound to 127.0.0.1 and the data is local test traffic.
+      # To change dashboards, log in as admin (Grafana asks you to set a new
+      # password on first login).
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      # No phoning home from a laptop stack.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      # Data sources and dashboards come from files in this repo
+      # ("provisioning"), so a fresh stack has them without any clicking.
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - tempo
+
+# Named volumes survive `make down`. `make clean-data` (docker compose down
+# -v) deletes them, including downloaded models.
+volumes:
+  ollama-models:
+  prometheus-data:
+  tempo-data:
+  grafana-data:

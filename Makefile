@@ -7,7 +7,7 @@
 
 # These targets are commands, not files. Without .PHONY, a file named `test`
 # in the repo root would make `make test` report "up to date" and do nothing.
-.PHONY: setup lint format test run
+.PHONY: setup lint format test run up down logs clean-data
 
 # Install all workspace members and dev tools into .venv, then install the git
 # pre-commit hook (.pre-commit-config.yaml). --install-hooks builds the hook
@@ -36,3 +36,34 @@ test:
 # Walkthrough: docs/walkthroughs/phase-1-gateway.md
 run:
 	uv run uvicorn gateway.main:app --reload
+
+# --- Local stack (infra/docker-compose.yml) ---------------------------------
+# Needs Docker with Compose v2. Walkthrough: docs/walkthroughs/phase-1-telemetry.md
+COMPOSE = docker compose -f infra/docker-compose.yml
+
+# Build the gateway image and start the model, the gateway and the telemetry
+# stack in the background. --build: rebuild the gateway image if its code
+# changed. --wait would block on the model download, so it is not used; the
+# model downloads in the background (follow it with `make logs`).
+up:
+	$(COMPOSE) up -d --build
+	@echo ""
+	@echo "Gateway:    http://localhost:8000/docs"
+	@echo "Grafana:    http://localhost:3000  (dashboard: mini-ai-factory > Gateway)"
+	@echo "Prometheus: http://localhost:9090"
+	@echo "First run downloads the model in the background: make logs"
+
+# Stop and remove the containers. Named volumes (downloaded models, stored
+# metrics and traces, Grafana state) are kept for next time.
+down:
+	$(COMPOSE) down
+
+# Follow the logs of every service (Ctrl-C to stop following).
+logs:
+	$(COMPOSE) logs -f
+
+# Stop everything AND delete the named volumes: models will download again,
+# and all stored metrics and traces are gone. For a clean slate only.
+clean-data:
+	$(COMPOSE) down -v
+

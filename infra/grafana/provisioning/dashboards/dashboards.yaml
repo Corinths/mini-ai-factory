@@ -1,0 +1,13 @@
+# Tells Grafana to load every dashboard JSON file in /var/lib/grafana/dashboards
+# (infra/grafana/dashboards in the repo). Edit the JSON in the repo, not in
+# the UI: allowUiUpdates is false, so UI changes cannot be saved and silently
+# drift from what is committed.
+apiVersion: 1
+
+providers:
+  - name: mini-ai-factory
+    folder: mini-ai-factory
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

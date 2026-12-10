@@ -1,0 +1,16 @@
+# Files Docker never sends to the build. Keeps builds fast (no .venv, which is
+# hundreds of MB) and keeps secrets out of images: a COPY of a directory
+# would otherwise include a local .env.
+.git
+.venv
+**/__pycache__
+**/*.py[cod]
+.ruff_cache
+.pytest_cache
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+docs
+infra

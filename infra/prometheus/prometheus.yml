@@ -1,0 +1,27 @@
+# Prometheus: stores the metrics the collector pushes to it over OTLP, and
+# answers the dashboard's queries (PromQL). It scrapes nothing itself; the
+# OTLP receiver is turned on with --web.enable-otlp-receiver in
+# docker-compose.yml.
+
+global:
+  # Not used for OTLP ingest, but Prometheus also scrapes itself below, and
+  # 15 s matches the gateway's metric export interval in compose.
+  scrape_interval: 15s
+
+otlp:
+  # Copy these resource attributes onto every series as labels, so a query
+  # can filter by them. service.name already becomes the `job` label; this
+  # adds the deployment name compose sets via OTEL_RESOURCE_ATTRIBUTES.
+  promote_resource_attributes:
+    - deployment.environment.name
+
+storage:
+  tsdb:
+    # Allow samples that arrive slightly late, which pushed data can.
+    out_of_order_time_window: 30m
+
+scrape_configs:
+  # Prometheus' own health, handy when debugging the stack.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
