@@ -9,7 +9,8 @@ is the "how does it actually work" companion. It builds on the
 
 Status as of 2026-12-10: Phase 1 build-order step 6 is done. It was run end to
 end on the local stack with a fake model server in place of Ollama (see "What
-was checked"). Steps 7 and 8 (batching, the k6 load test) are next.
+was checked"). Step 8, the k6 load test, followed in
+[the load test walkthrough](phase-1-loadtest.md); step 7, batching, is next.
 
 ## What exists now
 
@@ -283,6 +284,6 @@ Not checked (needs your laptop, step 4 above):
 1. **Batching experiment:** a queue in the gateway, which brings the
    queue-depth metric and panel. The roadmap leaves the batching design and
    its analysis to you.
-2. **k6 load test,** whose latency/throughput chart is the Phase 1 gate. It
-   will create its own tenant with a budget large enough not to throttle the
-   test.
+2. **k6 load test,** whose latency/throughput chart is the Phase 1 gate: done,
+   see [phase-1-loadtest.md](phase-1-loadtest.md). It runs as its own tenant
+   with a budget large enough never to throttle the test.

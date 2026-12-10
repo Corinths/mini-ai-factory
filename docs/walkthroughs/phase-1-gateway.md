@@ -10,8 +10,8 @@ Status as of 2026-12-10: Phase 1 build-order steps 2 (OpenAI-compatible
 endpoint) and 3 (streaming) are done. Steps 1 (pull a model) and the manual
 check below need your machine. Steps 4 and 5 (telemetry, compose) followed
 in [the telemetry walkthrough](phase-1-telemetry.md), step 6 (API keys and
-budgets) in [the budgets walkthrough](phase-1-budgets.md); steps 7 and 8
-(batching, k6) are next. `make run` keeps keys off, so the commands below
+budgets) in [the budgets walkthrough](phase-1-budgets.md), step 8 (k6) in
+[the load test walkthrough](phase-1-loadtest.md); step 7 (batching) is next. `make run` keeps keys off, so the commands below
 need no key.
 
 ## What exists now
@@ -319,5 +319,6 @@ Not checked, because it needs your machine:
 2. **docker-compose and `make up`:** done, same walkthrough.
 3. **Per-tenant API keys and token budgets:** done, see
    [phase-1-budgets.md](phase-1-budgets.md).
-4. **Batching experiment** and the **k6 load test**, whose latency/throughput
-   chart is the Phase 1 gate.
+4. **k6 load test**, whose latency/throughput chart is the Phase 1 gate: done,
+   see [phase-1-loadtest.md](phase-1-loadtest.md).
+5. **Batching experiment**, measured against the load test's baseline.
