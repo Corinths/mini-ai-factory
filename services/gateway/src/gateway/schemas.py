@@ -59,7 +59,10 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Name of the model on the upstream server, e.g. "qwen2.5:7b" for Ollama.
-    model: str = Field(min_length=1)
+    # max_length: real model names are a few dozen characters. The name is
+    # copied into telemetry (span name and attributes), so without a cap a
+    # client could make every span carry megabytes of text of its choosing.
+    model: str = Field(min_length=1, max_length=256)
     # min_length=1: an empty conversation is a client bug, so reject it here
     # instead of paying for an upstream round trip to get the same error.
     messages: list[ChatMessage] = Field(min_length=1)

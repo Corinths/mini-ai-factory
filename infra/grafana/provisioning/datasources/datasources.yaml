@@ -1,0 +1,20 @@
+# Grafana data sources, created at startup from this file ("provisioning").
+# Fixed uids, so the dashboard JSON can refer to them by uid and keeps
+# working on any machine.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy  # Grafana's server makes the queries, not your browser.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false

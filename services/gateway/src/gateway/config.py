@@ -1,7 +1,8 @@
 """Gateway configuration, read from environment variables.
 
-Every setting has a `GATEWAY_` prefix (for example `GATEWAY_UPSTREAM_BASE_URL`)
-and is documented in `.env.example` at the repo root. Nothing here is a secret
+Every setting has a `GATEWAY_` prefix (for example `GATEWAY_UPSTREAM_BASE_URL`),
+except the one standard OpenTelemetry variable noted below, and all are
+documented in `.env.example` at the repo root. Nothing here is a secret
 yet; when tenant API keys arrive later in Phase 1, they will be read the same
 way and never hard-coded.
 
@@ -50,6 +51,32 @@ class Settings(BaseSettings):
     # Without a separate value, a model server whose address silently drops
     # packets would hold each request for the full 120 s before the 502.
     upstream_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+
+    # Which kind of model server the upstream is, recorded on every span and
+    # metric as `gen_ai.provider.name` (OpenTelemetry's GenAI conventions
+    # require it). The gateway cannot tell from the URL whether it is talking
+    # to Ollama or vLLM, so it is told. Lower-case letters, digits, `_` and `.`
+    # only, because it becomes a metric label. Change it together with
+    # GATEWAY_UPSTREAM_BASE_URL.
+    upstream_provider_name: str = Field(default="ollama", pattern=r"^[a-z0-9_.]+$")
+
+    # Where to send traces and metrics: the base URL of an OpenTelemetry
+    # Collector's OTLP/HTTP receiver, e.g. http://otel-collector:4318.
+    #
+    # This one is NOT read from a GATEWAY_ variable. It uses the standard
+    # OTEL_EXPORTER_OTLP_ENDPOINT name (validation_alias replaces the prefix),
+    # because the OpenTelemetry exporters read that same variable themselves
+    # and every OpenTelemetry tool documents it under that name. The gateway
+    # reads it only to decide whether to export at all, and to reject a
+    # malformed URL at startup instead of on the first export.
+    #
+    # Unset (the default): telemetry is still recorded in-process but exported
+    # nowhere. That keeps `make run` quiet on a laptop with no collector,
+    # instead of logging a failed export every few seconds.
+    # Rationale: docs/adr/003-telemetry-with-opentelemetry.md §2.
+    otel_exporter_otlp_endpoint: HttpUrl | None = Field(
+        default=None, validation_alias="OTEL_EXPORTER_OTLP_ENDPOINT"
+    )
 
 
 @lru_cache

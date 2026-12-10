@@ -1,0 +1,32 @@
+# Tempo: stores traces and serves them to Grafana. Run as a single binary with
+# local disk storage, which is Tempo's documented setup for trying it out.
+# A real deployment uses object storage (S3 and the like) instead.
+
+# Lets Grafana stream search results as they are found.
+stream_over_http_enabled: true
+
+server:
+  # Tempo's HTTP API: Grafana's data source points here (port 3200).
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        # The collector sends traces over OTLP gRPC to this port.
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+compactor:
+  compaction:
+    # Keep traces for 3 days, then delete them. A laptop stack does not need
+    # more, and short retention limits how long any telemetry is kept.
+    block_retention: 72h
