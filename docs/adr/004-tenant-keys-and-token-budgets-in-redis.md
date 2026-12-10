@@ -7,7 +7,7 @@
   and current practices", and, by voice the same day, asked that the docs
   "give the why behind it and make details about why we made those
   decisions") instead of writing them himself, as `CLAUDE.md` otherwise asks.
-  Accepted when its PR merged, on Connor's instruction the same day to "keep
+  Accepted when its PR (#6) merged, on Connor's instruction the same day to "keep
   building and merging". The decisions match the code merged with it; Connor
   reviews them after the fact and can supersede any of them with a new ADR.
 - Code: `services/gateway/src/gateway/` (`tenants.py`, `budget.py`,
