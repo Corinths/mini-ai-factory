@@ -88,6 +88,11 @@ services:
       # stable ones (http.client.request.duration in s, url.full), which is
       # what FastAPI's server side already uses.
       OTEL_SEMCONV_STABILITY_OPT_IN: http
+      # API keys and token budgets (ADR-004). api_key is also the default;
+      # it is spelled out so the stack's behaviour is visible here. Create a
+      # tenant and a key with `make admin` (see the budgets walkthrough).
+      GATEWAY_AUTH_MODE: api_key
+      GATEWAY_REDIS_URL: redis://redis:6379/0
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -95,6 +100,33 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_started
+      redis:
+        condition: service_healthy
+
+  # Tenants, hashed API keys and token buckets (tenants.py, budget.py).
+  redis:
+    # Redis 8. Valkey (the Linux Foundation fork, BSD-licensed) is a drop-in
+    # alternative if Redis's licence ever matters; see ADR-004.
+    image: redis:8.8.6-alpine
+    # AOF (append-only file): every write is logged to disk and replayed on
+    # start, so tenants and keys survive a restart. everysec flushes the log
+    # once a second: a crash can lose up to a second of writes, which for
+    # token buckets means a second of spending forgotten. "always" would
+    # flush on every write, at a large cost in write speed, for data that
+    # does not need it. (Keys are written by gateway-admin, and an admin
+    # who just created one will notice if it vanished.)
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # No published port and no password: only the gateway, on this compose
+    # network, can reach it. A Redis reachable from outside needs a password
+    # (or ACL users) and TLS; Phase 4's network policies are where that
+    # boundary gets enforced. SECURITY.md lists this.
 
   # --- Telemetry pipeline -----------------------------------------------------
 
@@ -162,6 +194,7 @@ services:
 # Named volumes survive `make down`. `make clean-data` (docker compose down
 # -v) deletes them, including downloaded models.
 volumes:
+  redis-data:
   ollama-models:
   prometheus-data:
   tempo-data:

@@ -7,7 +7,7 @@
 
 # These targets are commands, not files. Without .PHONY, a file named `test`
 # in the repo root would make `make test` report "up to date" and do nothing.
-.PHONY: setup lint format test run up down logs clean-data
+.PHONY: setup lint format test run up down logs clean-data admin
 
 # Install all workspace members and dev tools into .venv, then install the git
 # pre-commit hook (.pre-commit-config.yaml). --install-hooks builds the hook
@@ -33,9 +33,12 @@ test:
 # Expects Ollama on localhost:11434 unless GATEWAY_UPSTREAM_BASE_URL says
 # otherwise (see .env.example). --reload restarts the server when a file is
 # saved; it is for development only, never for a deployed service.
+# GATEWAY_AUTH_MODE=disabled: no API keys or budgets, so no Redis is needed on
+# the laptop. The gateway's own default is api_key (ADR-004); `make up` runs
+# it that way. A variable set on the command line wins over .env.
 # Walkthrough: docs/walkthroughs/phase-1-gateway.md
 run:
-	uv run uvicorn gateway.main:app --reload
+	GATEWAY_AUTH_MODE=disabled uv run uvicorn gateway.main:app --reload
 
 # --- Local stack (infra/docker-compose.yml) ---------------------------------
 # Needs Docker with Compose v2. Walkthrough: docs/walkthroughs/phase-1-telemetry.md
@@ -53,8 +56,8 @@ up:
 	@echo "Prometheus: http://localhost:9090"
 	@echo "First run downloads the model in the background: make logs"
 
-# Stop and remove the containers. Named volumes (downloaded models, stored
-# metrics and traces, Grafana state) are kept for next time.
+# Stop and remove the containers. Named volumes (downloaded models, tenants
+# and API keys, stored metrics and traces, Grafana state) are kept.
 down:
 	$(COMPOSE) down
 
@@ -63,7 +66,15 @@ logs:
 	$(COMPOSE) logs -f
 
 # Stop everything AND delete the named volumes: models will download again,
-# and all stored metrics and traces are gone. For a clean slate only.
+# tenants and API keys are gone (create them again with `make admin`), and so
+# are all stored metrics and traces. For a clean slate only.
 clean-data:
 	$(COMPOSE) down -v
 
+# Manage tenants and API keys on the running stack, e.g.
+#   make admin ARGS="set-tenant demo --tokens-per-minute 20000"
+#   make admin ARGS="create-key demo"
+# Runs gateway-admin inside the gateway container, which already has
+# GATEWAY_REDIS_URL. Walkthrough: docs/walkthroughs/phase-1-budgets.md
+admin:
+	$(COMPOSE) exec gateway gateway-admin $(ARGS)

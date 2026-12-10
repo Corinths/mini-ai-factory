@@ -1,0 +1,22 @@
+# Project gitleaks configuration, read automatically by both the pre-commit
+# hook and the CI secret-scan job (gitleaks looks for .gitleaks.toml at the
+# root of what it scans). Rationale: docs/adr/001-secret-scanning-and-commit-hooks.md
+# and its "Revisit when" item on custom credential formats.
+
+[extend]
+# Keep every built-in rule (cloud keys, private keys, tokens of well-known
+# services) and add the project's own below. Without this line, the file
+# would replace the defaults instead of adding to them.
+useDefault = true
+
+# The gateway's tenant API keys (services/gateway/src/gateway/tenants.py):
+# "maf_" followed by 43 URL-safe base64 characters (32 random bytes). The
+# built-in rules do not know this format, and its randomness alone is not
+# always enough for their generic entropy check, so a leaked key could slip
+# through. Matching the exact length keeps placeholders in the docs such as
+# "maf_..." from tripping it.
+[[rules]]
+id = "mini-ai-factory-api-key"
+description = "mini-ai-factory gateway API key"
+regex = '''\bmaf_[A-Za-z0-9_-]{43}(?:[^A-Za-z0-9_-]|$)'''
+keywords = ["maf_"]

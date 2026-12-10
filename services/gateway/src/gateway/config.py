@@ -2,9 +2,10 @@
 
 Every setting has a `GATEWAY_` prefix (for example `GATEWAY_UPSTREAM_BASE_URL`),
 except the one standard OpenTelemetry variable noted below, and all are
-documented in `.env.example` at the repo root. Nothing here is a secret
-yet; when tenant API keys arrive later in Phase 1, they will be read the same
-way and never hard-coded.
+documented in `.env.example` at the repo root. Nothing here is a secret:
+tenant API keys live in Redis (as hashes), not in settings, and the Redis
+URL carries no password on the local stack. If it ever does, it arrives
+through the environment like everything else and is never hard-coded.
 
 Why pydantic-settings instead of `os.environ.get(...)` scattered through the
 code: the settings are declared once, with types and defaults, and parsed at
@@ -15,8 +16,9 @@ Rationale: docs/adr/002-gateway-proxies-openai-compatible-upstream.md §4.
 """
 
 from functools import lru_cache
+from typing import Literal, Self
 
-from pydantic import Field, HttpUrl
+from pydantic import Field, HttpUrl, RedisDsn, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -77,6 +79,43 @@ class Settings(BaseSettings):
     otel_exporter_otlp_endpoint: HttpUrl | None = Field(
         default=None, validation_alias="OTEL_EXPORTER_OTLP_ENDPOINT"
     )
+
+    # Who may call the gateway. Rationale: docs/adr/004-tenant-keys-and-token-
+    # budgets-in-redis.md.
+    #   api_key  (default): every chat request needs `Authorization: Bearer
+    #            <key>` with a key issued by `gateway-admin`, and is charged
+    #            against that tenant's token budget. Needs GATEWAY_REDIS_URL.
+    #   disabled: no key, no budget. For `make run` against a local model,
+    #            where there is nothing to protect. `make run` sets it
+    #            explicitly.
+    # The default is the safe one on purpose: forgetting to configure a
+    # deployed gateway leaves it locked (it refuses to start without Redis),
+    # not open to anyone who can reach the port.
+    auth_mode: Literal["api_key", "disabled"] = "api_key"
+
+    # Where tenant keys and token buckets live, e.g. redis://redis:6379/0.
+    # RedisDsn checks the scheme (redis:// or rediss:// for TLS) at startup.
+    redis_url: RedisDsn | None = None
+
+    # Tokens reserved for the answer when a request does not set max_tokens.
+    # A request's cost is unknown until the model has answered, so the gateway
+    # reserves an estimate up front (prompt estimate + this) and settles the
+    # difference afterwards. Too low lets one burst of requests overspend
+    # before the first ones settle; too high rejects requests a tenant could
+    # have afforded. 512 is a typical chat answer's upper end. See budget.py.
+    budget_default_completion_tokens: int = Field(default=512, gt=0)
+
+    @model_validator(mode="after")
+    def _api_keys_need_redis(self) -> Self:
+        # Checked at startup, like every other setting: an api_key gateway
+        # with nowhere to look keys up would otherwise start and then turn
+        # every request away with 503.
+        if self.auth_mode == "api_key" and self.redis_url is None:
+            raise ValueError(
+                "GATEWAY_REDIS_URL is required when GATEWAY_AUTH_MODE is api_key "
+                "(the default); set it, or set GATEWAY_AUTH_MODE=disabled"
+            )
+        return self
 
 
 @lru_cache

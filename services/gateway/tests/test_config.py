@@ -35,6 +35,8 @@ async def test_connect_timeout_is_separate_from_read_timeout(
         # Becomes a metric label, so spaces and capitals are rejected.
         ("GATEWAY_UPSTREAM_PROVIDER_NAME", "My Ollama"),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318"),
+        ("GATEWAY_AUTH_MODE", "open"),
+        ("GATEWAY_REDIS_URL", "localhost:6379"),  # No redis:// scheme.
     ],
 )
 def test_bad_settings_fail_at_startup(
@@ -48,6 +50,21 @@ def test_bad_settings_fail_at_startup(
     # Pydantic names the variable as it was read: the field name for GATEWAY_
     # settings, the full variable name for the OTEL_ one.
     assert name.removeprefix("GATEWAY_").lower() in str(excinfo.value).lower()
+
+
+def test_api_keys_are_on_by_default_and_need_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The safe default: with nothing configured, the gateway refuses to start
+    # rather than starting open. (conftest.py disables auth for most tests;
+    # removing the variable here restores the real default.)
+    monkeypatch.delenv("GATEWAY_AUTH_MODE")
+    monkeypatch.delenv("GATEWAY_REDIS_URL", raising=False)
+    with pytest.raises(ValidationError, match="GATEWAY_REDIS_URL is required"):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+    monkeypatch.setenv("GATEWAY_REDIS_URL", "redis://localhost:6379/0")
+    assert Settings(_env_file=None).auth_mode == "api_key"  # type: ignore[call-arg]
 
 
 def test_without_an_otlp_endpoint_nothing_is_exported(

@@ -4,24 +4,30 @@ The gateway is the single front door to the model. Clients speak OpenAI's Chat
 Completions API to it; it validates the request and forwards it to an
 OpenAI-compatible model server (Ollama on a laptop, vLLM or a hosted API later),
 then returns the upstream's answer. It is a validating proxy that also
-measures every call (traces and metrics, see telemetry.py). Each later slice
-adds one concern at this choke point instead of inside every client:
-per-tenant API keys and token budgets, batching, guardrails.
+measures every call (traces and metrics, see telemetry.py) and charges it to
+the calling tenant's token budget (tenants.py, budget.py). Each slice adds one
+concern at this choke point instead of inside every client: telemetry, keys
+and budgets, then batching and guardrails.
 
 Request path for `POST /v1/chat/completions`:
 
-    client -> FastAPI validation (schemas.ChatCompletionRequest)
-           -> chat_completions() -> ChatCallTelemetry starts a span and clock
+    client -> tenants.current_tenant: API key -> tenant (401 if not valid)
+           -> FastAPI validation (schemas.ChatCompletionRequest)
+           -> chat_completions() -> budget.reserve: estimated cost taken
+              from the tenant's bucket (429 if it does not fit)
+           -> ChatCallTelemetry starts a span and clock
            -> shared httpx.AsyncClient
            -> upstream POST {upstream_base_url}/chat/completions
            -> upstream JSON validated (schemas.ChatCompletionResponse)
            -> span ended, metrics recorded -> client
+           -> after the response: budget.settle charges the real cost
 
 Run locally with `uv run uvicorn gateway.main:app --reload` (with Ollama
 running; see docs/walkthroughs/phase-1-gateway.md). Interactive API docs are
 then at http://127.0.0.1:8000/docs.
 Rationale: docs/adr/002-gateway-proxies-openai-compatible-upstream.md
-(the proxy) and docs/adr/003-telemetry-with-opentelemetry.md (telemetry).
+(the proxy), docs/adr/003-telemetry-with-opentelemetry.md (telemetry) and
+docs/adr/004-tenant-keys-and-token-budgets-in-redis.md (keys and budgets).
 """
 
 from collections.abc import AsyncIterator, MutableMapping
@@ -29,14 +35,23 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 import httpx
+import redis.asyncio as redis
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from pydantic import BaseModel, ValidationError
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 
+from gateway.budget import (
+    Reservation,
+    TokenBudget,
+    estimate_prompt_tokens,
+    rate_limit_headers,
+    tokens_used,
+)
 from gateway.config import Settings, get_settings
+from gateway.errors import GatewayError
 from gateway.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -45,6 +60,7 @@ from gateway.schemas import (
 )
 from gateway.sse import SSEJSONParser
 from gateway.telemetry import ChatCallTelemetry, configure_telemetry
+from gateway.tenants import Tenant, current_tenant, get_redis
 
 
 def build_upstream_client(settings: Settings) -> httpx.AsyncClient:
@@ -82,6 +98,35 @@ def build_upstream_client(settings: Settings) -> httpx.AsyncClient:
     return client
 
 
+def build_redis_client(settings: Settings) -> redis.Redis | None:
+    """Create the process's Redis client, or None when auth is disabled.
+
+    Like the upstream client, one client (and its connection pool) for the
+    whole process. Creating it does not connect; the first command does, so a
+    Redis that is down does not stop the gateway from starting: requests get
+    503 until it is back, and /healthz keeps answering (see healthz).
+
+    decode_responses: Redis returns bytes; this decodes them to str, which is
+    what every value stored here is.
+    Timeouts: redis-py waits forever by default. A Redis that accepts the
+    connection and then hangs would hang every request with it, so both
+    connecting and each command get 2 seconds, after which the request fails
+    closed with 503. A healthy Redis on the same network answers in well under
+    a millisecond. redis-py also retries a failed command a few times with
+    backoff (its default), so a Redis restart of a second or two is ridden
+    out; a Redis that stays down can cost each request up to a few seconds
+    before its 503.
+    """
+    if settings.auth_mode == "disabled" or settings.redis_url is None:
+        return None
+    return redis.Redis.from_url(
+        str(settings.redis_url),
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Startup and shutdown for the whole process.
@@ -98,10 +143,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     shutdown_telemetry = configure_telemetry(settings)
     app.state.upstream = build_upstream_client(settings)
+    app.state.redis = build_redis_client(settings)
     try:
         yield
     finally:
         await app.state.upstream.aclose()
+        if app.state.redis is not None:
+            await app.state.redis.aclose()
         shutdown_telemetry()
 
 
@@ -160,10 +208,18 @@ def get_upstream(request: Request) -> httpx.AsyncClient:
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream)]
 # Same pattern for settings: the cached Settings object, overridable in tests.
 GatewaySettings = Annotated[Settings, Depends(get_settings)]
+# The calling tenant (None when auth is disabled), and the Redis client its
+# budget lives in. See tenants.py.
+CurrentTenant = Annotated[Tenant | None, Depends(current_tenant)]
+RedisClient = Annotated[redis.Redis | None, Depends(get_redis)]
 
 
 def error_response(
-    status_code: int, message: str, error_type: str, code: str | None = None
+    status_code: int,
+    message: str,
+    error_type: str,
+    code: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     """Build an error in OpenAI's `{"error": {...}}` shape.
 
@@ -175,7 +231,17 @@ def error_response(
     logs or error messages.
     """
     body = ErrorResponse(error=ErrorDetail(message=message, type=error_type, code=code))
-    return JSONResponse(status_code=status_code, content=body.model_dump())
+    return JSONResponse(
+        status_code=status_code, content=body.model_dump(), headers=headers
+    )
+
+
+@app.exception_handler(GatewayError)
+async def handle_gateway_error(request: Request, exc: GatewayError) -> JSONResponse:
+    """Send a GatewayError (401, 429, 503 ...) as an OpenAI-style error."""
+    return error_response(
+        exc.status_code, exc.message, exc.error_type, exc.code, exc.headers
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -228,13 +294,17 @@ async def healthz() -> HealthResponse:
 # infer the 200 schema from the return annotation and is told it here instead.
 OPENAPI_RESPONSES: dict[int | str, dict[str, object]] = {
     200: {"model": ChatCompletionResponse},
-    **{status: {"model": ErrorResponse} for status in (400, 502, 504)},
+    **{status: {"model": ErrorResponse} for status in (400, 401, 429, 502, 503, 504)},
 }
 
 
 @app.post("/v1/chat/completions", responses=OPENAPI_RESPONSES)
 async def chat_completions(
-    body: ChatCompletionRequest, upstream: UpstreamClient, settings: GatewaySettings
+    body: ChatCompletionRequest,
+    upstream: UpstreamClient,
+    settings: GatewaySettings,
+    tenant: CurrentTenant,
+    redis_client: RedisClient,
 ) -> Response:
     """OpenAI-compatible chat completion, forwarded to the upstream model server.
 
@@ -247,7 +317,27 @@ async def chat_completions(
     requests (health checks, other tenants) during that wait. A blocking call
     (e.g. `requests.post`) would freeze every request on this worker for the
     full 20 seconds.
+
+    `tenant` is resolved before `body` is validated (FastAPI runs the
+    dependency first), so a request without a valid key gets 401 no matter
+    what its body holds.
     """
+    # Budget first: a request the tenant cannot afford is refused before it
+    # costs anything, and is not a chat call (no chat span, no gen_ai
+    # metrics; the HTTP server span records the 429, and
+    # gateway.budget.rejections counts it). reserve() raises GatewayError,
+    # which handle_gateway_error turns into the 429 or 503.
+    budget: TokenBudget | None = None
+    reservation: Reservation | None = None
+    if tenant is not None and redis_client is not None:
+        budget = TokenBudget(redis_client)
+        reservation = await budget.reserve(
+            tenant,
+            prompt_estimate=estimate_prompt_tokens(body.messages),
+            max_completion_tokens=body.max_tokens
+            or settings.budget_default_completion_tokens,
+        )
+
     # model_dump turns the validated model back into JSON-ready data. Only the
     # fields defined in ChatCompletionRequest exist on it, so only those are
     # forwarded. exclude_none leaves out optional fields the client did not set,
@@ -265,6 +355,7 @@ async def chat_completions(
         # httpx leaves port as None when the URL uses the scheme's default.
         server_port=upstream.base_url.port
         or (443 if upstream.base_url.scheme == "https" else 80),
+        tenant_id=tenant.id if tenant is not None else None,
     )
 
     # Safety net: if anything below raises an exception nobody anticipated
@@ -272,13 +363,42 @@ async def chat_completions(
     # its error type, as the conventions suggest. Without this the span would
     # never end, and so never be exported. end() ignores a second call, so
     # the paths that already ended the call are unaffected.
+    # If a bug raises here, the reservation is not settled: the tenant stays
+    # charged the estimate for that call, the conservative side to err on.
     try:
         if body.stream:
-            return await stream_completion(payload, upstream, call)
-        return await complete(payload, upstream, call)
+            response = await stream_completion(payload, upstream, call)
+        else:
+            response = await complete(payload, upstream, call)
     except Exception as exc:
         call.end(error_type=type(exc).__qualname__)
         raise
+
+    if budget is not None and reservation is not None:
+        # Tell the client where its budget stands, in OpenAI's header names.
+        # On an error response too: a failed call refunds at settle time, but
+        # the client's next decision may still depend on what is left.
+        response.headers.update(rate_limit_headers(reservation))
+        # Settle after the response has gone out, as a background task:
+        # Starlette runs it once the last byte is sent (for a stream, once
+        # the relay has finished and ended the call), so the real token
+        # counts are known, and the client never waits on it. A streamed
+        # response already has a background task (close_if_never_started);
+        # BackgroundTasks runs both, in order, so the call is certainly
+        # ended before it is settled.
+        tasks = BackgroundTasks()
+        if response.background is not None:
+            tasks.add_task(response.background)
+        tasks.add_task(settle_call, budget, reservation, call)
+        response.background = tasks
+    return response
+
+
+async def settle_call(
+    budget: TokenBudget, reservation: Reservation, call: ChatCallTelemetry
+) -> None:
+    """Charge the tenant what the call really used (see budget.tokens_used)."""
+    await budget.settle(reservation, tokens_used(reservation, call))
 
 
 async def complete(

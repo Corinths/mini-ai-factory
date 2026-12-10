@@ -57,8 +57,42 @@ above can build on them.
   acceptable because of that binding and because the data is local test
   traffic. Traces are kept 3 days, metrics 7.
 
-Open: when tenants arrive, one tenant's requests must not be visible in
-another tenant's view of traces (`docs/ROADMAP.md`, Phase 1 security angle).
+Open: one tenant's requests must not be visible in another tenant's view of
+traces (`docs/ROADMAP.md`, Phase 1 security angle). Traces now carry
+`gateway.tenant.id` and never prompt text, so nothing sensitive is in them to
+leak; but there is no per-tenant view yet. Every Grafana user sees every
+tenant's call timings and token counts. Per-tenant views would need Grafana
+access control or a query layer that filters by tenant.
+
+## API keys and tenant budgets
+
+Implemented in Phase 1 (rationale:
+[ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md)). Facts
+about the code, for the threat model above to build on.
+
+- API keys are 32 random bytes with a `maf_` prefix. Redis stores only their
+  SHA-256 hashes; a key is shown once, by `gateway-admin create-key`, and
+  never logged, put in telemetry or echoed in an error.
+  `test_keys_are_stored_only_as_hashes_and_never_echoed` checks this.
+- `.gitleaks.toml` adds a rule for the key format to the pre-commit hook and
+  the CI secret scan.
+- Keys are required by default (`GATEWAY_AUTH_MODE=api_key`), and the gateway
+  refuses to start without Redis in that mode. Only `make run` turns them
+  off.
+- Authentication runs before request validation: an anonymous caller gets
+  401 whatever it sends.
+- If Redis is unreachable, requests get 503: the gateway fails closed rather
+  than serving unauthenticated or unmetered requests.
+- Token budgets limit how much of the model one tenant can use, which bounds
+  the damage of a leaked key or a runaway client to that tenant's budget.
+- Known gap, acceptable on a laptop only: the compose Redis has no password
+  and no TLS. It publishes no port, so only containers on the compose network
+  reach it. Anywhere else it needs a password or ACL user (in
+  `GATEWAY_REDIS_URL`, which then becomes a secret), TLS, and a network
+  policy allowing only the gateway (Phase 4).
+- Known gap: anyone with shell access to the gateway container can create
+  keys with `gateway-admin`. That is the intended admin path; it makes host
+  access the admin credential.
 
 ## Reporting a vulnerability
 

@@ -23,8 +23,17 @@ dependencies = [
     "opentelemetry-instrumentation-httpx>=0.66b2",
     "opentelemetry-sdk>=1.45.2",
     "pydantic-settings>=2.16.4",  # Typed config read from GATEWAY_* env vars (see config.py).
+    # Redis client (its asyncio API) for tenant API keys and token budgets
+    # (tenants.py, budget.py, ADR-004). Pure Python; the optional hiredis
+    # parser is left out because nothing here is parse-bound.
+    "redis>=8.2.0",
     "uvicorn>=0.54.0",   # ASGI server that runs the app.
 ]
+
+# Commands installed with the package. `gateway-admin` manages tenants and
+# API keys (src/gateway/admin.py); inside the container it is on PATH.
+[project.scripts]
+gateway-admin = "gateway.admin:main"
 
 # uv's own build backend. It expects the src layout (src/gateway/__init__.py),
 # which keeps the package importable only once installed, never by accident
