@@ -22,6 +22,9 @@ dependencies = ["gateway"]
 # `dev` group by default; container builds use `--no-dev` to leave it out.
 [dependency-groups]
 dev = [
+    # In-memory Redis for the gateway tests. The [lua] extra adds lupa, a Lua
+    # interpreter, so the token-bucket script runs in tests as it does in Redis.
+    "fakeredis[lua]>=2.41.0",
     "httpx>=0.28.1",  # Test client for the ASGI apps (also a gateway runtime dep since Phase 1).
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",

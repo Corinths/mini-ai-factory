@@ -33,6 +33,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 
+from gateway.config import get_settings
 from gateway.main import app, get_upstream
 
 # --- In-memory telemetry, installed once for the whole test run -------------
@@ -107,6 +108,26 @@ def telemetry() -> Telemetry:
     _span_exporter.clear()
     _metric_reader.get_metrics_data()  # Discard everything recorded so far.
     return Telemetry()
+
+
+# --- Settings -------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def auth_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Run every test with API keys off unless the test turns them on.
+
+    The gateway's default is GATEWAY_AUTH_MODE=api_key, which needs Redis.
+    Most tests are about proxying and telemetry, not keys, so they run as
+    `make run` does, with auth disabled. The key and budget tests
+    (test_budgets.py) switch it on explicitly with an in-memory Redis.
+    get_settings is cached for the whole process, so the cache is cleared
+    around each test to pick up the variable (and to drop it afterwards).
+    """
+    monkeypatch.setenv("GATEWAY_AUTH_MODE", "disabled")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 # --- Fake model server and in-process client --------------------------------

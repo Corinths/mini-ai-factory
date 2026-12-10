@@ -84,6 +84,14 @@ ERROR_TYPE = "error.type"
 # non-streamed calls have different latency profiles and the dashboard
 # should not mix them.
 STREAM = "gateway.stream"
+# Gateway-specific: which tenant made the call (tenants.py). Safe as a metric
+# label, unlike most identifiers, because tenants are created by an operator
+# with gateway-admin, never by a client, so there are as many values as the
+# operator chose to create. Absent when auth is disabled.
+TENANT_ID = "gateway.tenant.id"
+# Why a request was turned away by its budget: "rate_limited" (try again
+# later) or "request_too_large" (it can never fit). See budget.py.
+BUDGET_REJECTION_REASON = "gateway.budget.rejection_reason"
 
 # The only operation this gateway performs today. Embeddings or tool calls
 # would add others.
@@ -158,6 +166,12 @@ _input_tokens_total = _meter.create_counter(
     "gen_ai.client.inference.usage.input_tokens",
     unit="{token}",
     description="Input tokens, summed. Its rate is prompt-processing throughput.",
+)
+_budget_rejections = _meter.create_counter(
+    "gateway.budget.rejections",
+    unit="{request}",
+    description="Requests turned away with 429 because the tenant's token "
+    "budget could not cover them",
 )
 _output_tokens_total = _meter.create_counter(
     "gen_ai.client.inference.usage.output_tokens",
@@ -254,6 +268,7 @@ class ChatCallTelemetry:
         provider_name: str,
         server_address: str,
         server_port: int,
+        tenant_id: str | None = None,
     ) -> None:
         self._start = time.perf_counter()
         self._last_chunk_at: float | None = None
@@ -263,6 +278,8 @@ class ChatCallTelemetry:
         self._finish_reasons: list[str] = []
         self._input_tokens: int | None = None
         self._output_tokens: int | None = None
+        self._output_chunks = 0
+        self._error_type: str | None = None
 
         # Attributes every metric data point from this call carries. Kept to
         # values with a small, fixed set of possibilities: each distinct
@@ -277,6 +294,8 @@ class ChatCallTelemetry:
             SERVER_PORT: server_port,
             STREAM: request.stream,
         }
+        if tenant_id is not None:
+            self._metric_attributes[TENANT_ID] = tenant_id
 
         # The span can carry more detail than metrics, because each span is
         # one record, not a time series: cardinality is not a concern here.
@@ -352,6 +371,7 @@ class ChatCallTelemetry:
                     now - self._last_chunk_at, self._metric_attributes
                 )
             self._last_chunk_at = now
+            self._output_chunks += 1
 
         model = event.get("model")
         if isinstance(model, str):
@@ -377,6 +397,7 @@ class ChatCallTelemetry:
         if self._ended:
             return
         self._ended = True
+        self._error_type = error_type
 
         attributes = dict(self._metric_attributes)
         if error_type is None or self._response_model is not None:
@@ -411,6 +432,30 @@ class ChatCallTelemetry:
 
         self._span.end()
 
+    # Read-only views of what was observed, for the budget settlement that runs
+    # after the call has ended (budget.tokens_used). Telemetry and budgets need
+    # the same facts about a call, so they are collected once, here.
+
+    @property
+    def input_tokens(self) -> int | None:
+        """Prompt tokens the upstream reported, if it reported usage."""
+        return self._input_tokens
+
+    @property
+    def output_tokens(self) -> int | None:
+        """Answer tokens the upstream reported, if it reported usage."""
+        return self._output_tokens
+
+    @property
+    def output_chunks(self) -> int:
+        """Streamed events that carried output (0 for a non-streamed call)."""
+        return self._output_chunks
+
+    @property
+    def error_type(self) -> str | None:
+        """The outcome end() was called with: None for success."""
+        return self._error_type
+
     def _add_finish_reasons(self, choices: Iterable[object]) -> None:
         for choice in choices:
             if isinstance(choice, dict):
@@ -437,3 +482,13 @@ def _carries_output(choice: object) -> bool:
         return True
     tool_calls = delta.get("tool_calls")
     return isinstance(tool_calls, list) and bool(tool_calls)
+
+
+def record_budget_rejection(tenant_id: str, reason: str) -> None:
+    """Count one request refused by a tenant's token budget (budget.py).
+
+    Rejected requests never become chat calls (the model is not called), so
+    they appear in no gen_ai metric; this counter is where the dashboard sees
+    them. Attributes: the tenant and the reason, both bounded sets.
+    """
+    _budget_rejections.add(1, {TENANT_ID: tenant_id, BUDGET_REJECTION_REASON: reason})
