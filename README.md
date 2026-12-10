@@ -16,7 +16,7 @@ each layer costs and what it stops.
 | Phase | What it proves | State |
 |---|---|---|
 | 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done, pending merge |
-| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, the `make up` stack with a Grafana dashboard, and per-tenant API keys and token budgets done; batching and load test next |
+| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming, OpenTelemetry traces and metrics, the `make up` stack with a Grafana dashboard, per-tenant API keys and token budgets, and the k6 load test done; the baseline chart (from a laptop run) and batching next |
 | 2. Network-ops MCP server | An agent answers questions from live switch data, and cannot change config without approval | Planned |
 | 3. Guardrails and red team | Attack success rate before and after guardrails, mapped to OWASP LLM Top 10 and MITRE ATLAS | Planned |
 | 4. Kubernetes, Cilium, eBPF | A guardrail bypass still cannot exfiltrate data, because the network says no | Planned |
@@ -72,6 +72,15 @@ is down, requests are refused, not let through. Why:
 [ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md).
 Walkthrough: [docs/walkthroughs/phase-1-budgets.md](docs/walkthroughs/phase-1-budgets.md).
 
+**Load test** (`loadtest/`): `make loadtest` runs k6 against the stack at a
+series of fixed request rates, one minute each, and `make chart` draws latency
+(p50, p99, time to first token) against delivered tokens per second. Requests
+arrive on a schedule whatever the latency, as real users' do, so queueing
+shows up instead of the test slowing down with the model. The chart will
+appear here once it has been run against the real model on a laptop. Why:
+[ADR-005](docs/adr/005-load-testing-with-k6.md). Walkthrough:
+[docs/walkthroughs/phase-1-loadtest.md](docs/walkthroughs/phase-1-loadtest.md).
+
 **Supply-chain and secret hygiene** (Phase 0):
 
 - One `uv.lock` for every service; CI fails if it is stale.
@@ -112,6 +121,8 @@ make up                    # Ollama, gateway, Redis, collector, Prometheus, Temp
                            # dashboard at http://localhost:3000
 make admin ARGS="set-tenant dev --tokens-per-minute 100000"
 make admin ARGS="create-key dev"   # prints the key once
+make loadtest              # k6 baseline run (needs a key for a load test tenant, see its walkthrough)
+make chart                 # docs/images/latency-throughput.png from that run
 make down                  # stop; downloaded model, keys and stored data are kept
 ```
 
@@ -137,6 +148,7 @@ tradeoffs and the alternatives considered:
 - [ADR-002](docs/adr/002-gateway-proxies-openai-compatible-upstream.md): the gateway as a validating proxy to an OpenAI-compatible model server
 - [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
 - [ADR-004](docs/adr/004-tenant-keys-and-token-budgets-in-redis.md): tenant API keys hashed in Redis, and token budgets as a Redis token bucket with reserve-then-settle
+- [ADR-005](docs/adr/005-load-testing-with-k6.md): k6 load test at fixed arrival rates, one steady step per rate; TTFT from the gateway's histogram, not the client
 
 ## Security
 

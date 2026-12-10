@@ -46,3 +46,7 @@ models/
 # Personal Claude Code overrides (shared project config in .claude/ is tracked)
 .claude/settings.local.json
 CLAUDE.local.md
+
+# Load test output (make loadtest). Results are per machine; the chart that
+# goes in the README is committed under docs/images/ on purpose.
+loadtest/results/

@@ -7,7 +7,7 @@
 
 # These targets are commands, not files. Without .PHONY, a file named `test`
 # in the repo root would make `make test` report "up to date" and do nothing.
-.PHONY: setup lint format test run up down logs clean-data admin
+.PHONY: setup lint format test run up down logs clean-data admin loadtest chart
 
 # Install all workspace members and dev tools into .venv, then install the git
 # pre-commit hook (.pre-commit-config.yaml). --install-hooks builds the hook
@@ -78,3 +78,25 @@ clean-data:
 # GATEWAY_REDIS_URL. Walkthrough: docs/walkthroughs/phase-1-budgets.md
 admin:
 	$(COMPOSE) exec gateway gateway-admin $(ARGS)
+
+# --- Load test (loadtest/, ADR-005) -----------------------------------------
+# Run k6 against the running stack (`make up` first) and write
+# loadtest/results/summary.json. Needs MAF_KEY: the API key of a tenant with
+# a budget far above what the model can produce, e.g.
+#   make admin ARGS="set-tenant loadtest --tokens-per-minute 10000000"
+#   make admin ARGS="create-key loadtest"
+#   export MAF_KEY=...   (the key it printed)
+# Settings can be given on the command line and are passed through, e.g.
+#   make loadtest RATES=0.5,1,2 STEP_DURATION=30s
+# A full default run takes about 7.5 minutes. --user: write the results file
+# as you, not as k6's container user. Walkthrough: docs/walkthroughs/phase-1-loadtest.md
+loadtest:
+	@mkdir -p loadtest/results
+	$(COMPOSE) --profile loadtest run --rm --user "$$(id -u):$$(id -g)" k6
+
+# Draw the latency/throughput chart from the last load test into
+# docs/images/latency-throughput.png (the one the README shows). Asks
+# Prometheus (localhost:9090) for time to first token, so run it while the
+# stack is still up, about a minute after the load test ends.
+chart:
+	uv run loadtest/chart.py

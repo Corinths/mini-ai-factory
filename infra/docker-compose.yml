@@ -191,6 +191,34 @@ services:
       - prometheus
       - tempo
 
+  # Load generator (loadtest/chat.js, ADR-005). Not part of the running stack:
+  # the "loadtest" profile keeps `make up` from starting it. `make loadtest`
+  # runs it once with `docker compose --profile loadtest run --rm k6`, on this
+  # network, so it reaches the gateway by its service name like any client
+  # inside the stack would.
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["loadtest"]
+    command: ["run", "/scripts/chat.js"]
+    environment:
+      # Passed through from your shell (or `make loadtest RATES=...`). An
+      # unset variable arrives empty and the script uses its default.
+      # MAF_KEY is the load test tenant's API key; the script stops at once
+      # if it is missing. It is only put in request headers, never logged.
+      MAF_KEY: ${MAF_KEY:-}
+      RATES: ${RATES:-}
+      STEP_DURATION: ${STEP_DURATION:-}
+      STEP_GAP: ${STEP_GAP:-}
+      MAX_TOKENS: ${MAX_TOKENS:-}
+      STREAM: ${STREAM:-}
+      MODEL: ${MODEL:-}
+    volumes:
+      - ../loadtest:/scripts:ro
+      # summary.json lands in loadtest/results/ (git-ignored).
+      - ../loadtest/results:/results
+    depends_on:
+      - gateway
+
 # Named volumes survive `make down`. `make clean-data` (docker compose down
 # -v) deletes them, including downloaded models.
 volumes:

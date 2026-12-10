@@ -93,6 +93,11 @@ about the code, for the threat model above to build on.
 - Known gap: anyone with shell access to the gateway container can create
   keys with `gateway-admin`. That is the intended admin path; it makes host
   access the admin credential.
+- The load test (`make loadtest`, ADR-005) runs as a tenant with a budget of
+  10 million tokens a minute, so its key is effectively unmetered. Its key is
+  passed to k6 as `MAF_KEY` and only placed in request headers; k6's
+  `--http-debug=full` would print it, so it is not used. On anything shared,
+  revoke the load test key after each run.
 
 ## Reporting a vulnerability
 

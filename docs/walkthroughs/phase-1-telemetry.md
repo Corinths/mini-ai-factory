@@ -12,8 +12,9 @@ Status as of 2026-12-10: Phase 1 build-order steps 4 (OpenTelemetry) and 5
 The stack was run end to end in the environment that wrote it, with a fake
 model server in place of Ollama (see "What was checked"). Step 6 (API keys
 and budgets) followed in [the budgets walkthrough](phase-1-budgets.md); the
-stack's gateway now needs a key, which step 1 below creates. Steps 7 and 8
-(batching, the k6 load test) are next.
+stack's gateway now needs a key, which step 1 below creates. Step 8, the k6
+load test, is in [the load test walkthrough](phase-1-loadtest.md); step 7,
+batching, is next.
 
 ## What exists now
 
@@ -401,5 +402,6 @@ Not checked, because the environment could not download a model:
    estimate (ADR-004 §4).
 2. **Batching experiment:** a queue in the gateway, which brings the
    queue-depth metric and panel.
-3. **k6 load test,** whose latency/throughput chart is the Phase 1 gate. It
-   reads the metrics above.
+3. **k6 load test,** whose latency/throughput chart is the Phase 1 gate:
+   done, see the [load test walkthrough](phase-1-loadtest.md). Its chart
+   takes time to first token from the histogram above.

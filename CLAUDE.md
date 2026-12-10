@@ -18,6 +18,8 @@ network-ops MCP agent, guardrails/red team, Kubernetes + Cilium zero trust.
 - make run     gateway on :8000 with reload, API keys off (needs Ollama on :11434)
 - make up      build and start the local stack (infra/docker-compose.yml)
 - make admin   gateway-admin in the stack, e.g. make admin ARGS="list"
+- make loadtest  k6 against the stack (needs MAF_KEY; settings: RATES, STEP_DURATION, ...)
+- make chart   latency/throughput PNG from the last load test
 
 ## Rules
 - Plan before implementing anything over ~50 lines; wait for approval.
