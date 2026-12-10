@@ -15,6 +15,7 @@ network-ops MCP agent, guardrails/red team, Kubernetes + Cilium zero trust.
 - make lint    ruff check + format check
 - make format  apply ruff autofixes and formatting
 - make test    pytest
+- make run     gateway on :8000 with reload (needs Ollama on :11434)
 - make up      docker compose up (once it exists)
 
 ## Rules
