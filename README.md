@@ -122,7 +122,7 @@ tradeoffs and the alternatives considered:
 - [ADR-000](docs/adr/000-monorepo-and-tooling.md): monorepo, uv workspace, FastAPI, Ruff, pytest, CI hardening
 - [ADR-001](docs/adr/001-secret-scanning-and-commit-hooks.md): secret scanning and commit hooks, in three layers
 - [ADR-002](docs/adr/002-gateway-proxies-openai-compatible-upstream.md): the gateway as a validating proxy to an OpenAI-compatible model server
-- [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md) (proposed): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
+- [ADR-003](docs/adr/003-telemetry-with-opentelemetry.md): gateway telemetry with OpenTelemetry and the GenAI conventions, exported through a collector
 
 ## Security
 

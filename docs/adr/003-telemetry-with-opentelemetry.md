@@ -1,14 +1,15 @@
 # ADR-003: Gateway telemetry with OpenTelemetry and the GenAI conventions
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
 - Authorship: written by Claude. Connor delegated the writing of this ADR on
   2026-12-10 ("Finish the decision notes for me using best judgement and
   current practices", and, by voice the same day, asked that the docs "give
   the why behind it and make details about why we made those decisions")
-  instead of writing it himself, as `CLAUDE.md` otherwise asks. The decisions
-  match the code in the same PR; Connor reviews them there. Status stays
-  Proposed until he accepts it.
+  instead of writing it himself, as `CLAUDE.md` otherwise asks. Accepted when
+  its PR (#5) merged, on Connor's instruction the same day to "keep building
+  and merging". The decisions match the code merged with it; Connor reviews
+  them after the fact and can supersede any of them with a new ADR.
 - Code: `services/gateway/src/gateway/` (`telemetry.py`, `sse.py`, `main.py`,
   `config.py`), `services/gateway/tests/` (`conftest.py`, `test_telemetry.py`,
   `test_sse.py`)
