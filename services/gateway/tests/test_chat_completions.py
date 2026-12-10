@@ -9,20 +9,19 @@ tests assert on exactly what the gateway sent upstream.
 
 How the swap works: the route gets its client from the `get_upstream`
 dependency. `app.dependency_overrides[get_upstream]` tells FastAPI to call the
-override instead, for as long as the override is set. The fixture below
-removes it after each test so tests cannot leak into each other.
+override instead, for as long as the override is set. The `use_upstream`
+fixture (in conftest.py, shared with the telemetry tests) removes it after
+each test so tests cannot leak into each other.
 """
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
 
-from gateway.main import app, get_upstream
-
 # A type alias for "a fake model server": takes the request the gateway sent,
-# returns the response the gateway will receive.
+# returns the response the gateway will receive. (conftest.py has the same.)
 Handler = Callable[[httpx.Request], httpx.Response]
 
 VALID_REQUEST = {
@@ -47,36 +46,6 @@ UPSTREAM_COMPLETION = {
     ],
     "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
 }
-
-
-@pytest.fixture
-def use_upstream() -> Iterator[Callable[[Handler], None]]:
-    """Return a function that installs a fake model server for one test.
-
-    Usage inside a test: `use_upstream(handler)`. The fixture is a factory
-    rather than a fixed fake so each test states, right where it is read, what
-    the upstream does in that scenario.
-    """
-
-    def install(handler: Handler) -> None:
-        # Same base_url shape as production, so path joining is exercised too.
-        client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), base_url="http://upstream.test/v1"
-        )
-        app.dependency_overrides[get_upstream] = lambda: client
-
-    yield install
-    app.dependency_overrides.clear()
-
-
-@pytest.fixture
-async def client() -> AsyncIterator[httpx.AsyncClient]:
-    """An HTTP client that calls the gateway in-process (no server, no socket)."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://gateway.test"
-    ) as c:
-        yield c
 
 
 @pytest.mark.anyio
@@ -124,6 +93,8 @@ async def test_forwards_validated_request_and_returns_completion(
         (VALID_REQUEST | {"temperature": 5}, "temperature"),
         # Missing model.
         ({"messages": VALID_REQUEST["messages"]}, "model"),
+        # Model name too long (it is copied into telemetry, so it is capped).
+        (VALID_REQUEST | {"model": "m" * 257}, "model"),
     ],
 )
 async def test_invalid_requests_are_rejected_before_any_upstream_call(

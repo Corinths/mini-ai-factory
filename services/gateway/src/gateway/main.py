@@ -3,31 +3,36 @@
 The gateway is the single front door to the model. Clients speak OpenAI's Chat
 Completions API to it; it validates the request and forwards it to an
 OpenAI-compatible model server (Ollama on a laptop, vLLM or a hosted API later),
-then returns the upstream's answer. Today it is a validating proxy. Each later
-slice adds one concern at this choke point instead of inside every client:
-telemetry, per-tenant API keys and token budgets, batching, guardrails.
+then returns the upstream's answer. It is a validating proxy that also
+measures every call (traces and metrics, see telemetry.py). Each later slice
+adds one concern at this choke point instead of inside every client:
+per-tenant API keys and token budgets, batching, guardrails.
 
 Request path for `POST /v1/chat/completions`:
 
     client -> FastAPI validation (schemas.ChatCompletionRequest)
-           -> chat_completions() -> shared httpx.AsyncClient
+           -> chat_completions() -> ChatCallTelemetry starts a span and clock
+           -> shared httpx.AsyncClient
            -> upstream POST {upstream_base_url}/chat/completions
-           -> upstream JSON validated (schemas.ChatCompletionResponse) -> client
+           -> upstream JSON validated (schemas.ChatCompletionResponse)
+           -> span ended, metrics recorded -> client
 
 Run locally with `uv run uvicorn gateway.main:app --reload` (with Ollama
 running; see docs/walkthroughs/phase-1-gateway.md). Interactive API docs are
 then at http://127.0.0.1:8000/docs.
-Rationale: docs/adr/002-gateway-proxies-openai-compatible-upstream.md.
+Rationale: docs/adr/002-gateway-proxies-openai-compatible-upstream.md
+(the proxy) and docs/adr/003-telemetry-with-opentelemetry.md (telemetry).
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from pydantic import BaseModel, ValidationError
 from starlette.background import BackgroundTask
 
@@ -38,6 +43,8 @@ from gateway.schemas import (
     ErrorDetail,
     ErrorResponse,
 )
+from gateway.sse import SSEJSONParser
+from gateway.telemetry import ChatCallTelemetry, configure_telemetry
 
 
 def build_upstream_client(settings: Settings) -> httpx.AsyncClient:
@@ -57,14 +64,22 @@ def build_upstream_client(settings: Settings) -> httpx.AsyncClient:
     in seconds instead of minutes. Note the read timeout is per read, not per
     request: a stream that keeps sending tokens never hits it, only one that
     goes silent for that long.
+
+    instrument_client: wraps this one client (not every httpx client in the
+    process) so each upstream call gets an HTTP client span, nested under the
+    gateway's `chat` span. It also adds a `traceparent` header to the request,
+    the W3C Trace Context standard: a model server that is traced itself
+    (vLLM can be) would then join the same trace. Ollama ignores the header.
     """
-    return httpx.AsyncClient(
+    client = httpx.AsyncClient(
         base_url=str(settings.upstream_base_url),
         timeout=httpx.Timeout(
             settings.upstream_timeout_seconds,
             connect=settings.upstream_connect_timeout_seconds,
         ),
     )
+    HTTPXClientInstrumentor.instrument_client(client)
+    return client
 
 
 @asynccontextmanager
@@ -75,15 +90,52 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     when it stops. Opening the client here and closing it on shutdown means
     open connections are released cleanly instead of being left for the
     garbage collector (httpx warns about unclosed clients).
+
+    Telemetry is configured first, so the very first request is measured, and
+    shut down last, after the client, so the spans of requests that finished
+    during shutdown are still flushed to the collector.
     """
-    app.state.upstream = build_upstream_client(get_settings())
+    settings = get_settings()
+    shutdown_telemetry = configure_telemetry(settings)
+    app.state.upstream = build_upstream_client(settings)
     try:
         yield
     finally:
         await app.state.upstream.aclose()
+        shutdown_telemetry()
 
 
-app = FastAPI(title="mini-ai-factory gateway", lifespan=lifespan)
+def is_health_check(scope: MutableMapping[str, Any]) -> bool:
+    """True for /healthz requests, which get no telemetry at all.
+
+    Docker and Kubernetes call /healthz every few seconds. Tracing those calls
+    would bury real requests in Tempo, and counting them would skew the HTTP
+    latency histogram towards "fast", hiding how slow real requests are.
+    """
+    return scope.get("path") == "/healthz"
+
+
+# FastAPI's built-in OpenTelemetry support (FastAPI 0.16x) does the server
+# side of HTTP telemetry for every route: one SERVER span per incoming request
+# (method, route, status code) and the standard HTTP metrics
+# `http.server.request.duration` and `http.server.active_requests`; the latter
+# is the dashboard's "requests in flight". It records through the global
+# providers, and stays dormant until configure_telemetry() installs real ones.
+#
+# operation_spans (default on): child spans for the route function, its
+# dependency resolution and its background tasks, so a trace shows where time
+# inside the gateway went, not only the total.
+# logs=False: FastAPI would otherwise turn request validation failures into
+# OpenTelemetry log records that include the invalid input values. For this
+# API those values are the prompt, so the feature is off (no log pipeline is
+# configured today, but this keeps it off if one is added).
+# exclude: health checks, see is_health_check.
+# Rationale: docs/adr/003-telemetry-with-opentelemetry.md §3.
+app = FastAPI(
+    title="mini-ai-factory gateway",
+    lifespan=lifespan,
+    telemetry={"logs": False, "exclude": is_health_check},
+)
 
 
 def get_upstream(request: Request) -> httpx.AsyncClient:
@@ -101,6 +153,8 @@ def get_upstream(request: Request) -> httpx.AsyncClient:
 # `Annotated[..., Depends(...)]` is FastAPI's recommended form: the type checker
 # sees an httpx.AsyncClient, and FastAPI sees how to provide it.
 UpstreamClient = Annotated[httpx.AsyncClient, Depends(get_upstream)]
+# Same pattern for settings: the cached Settings object, overridable in tests.
+GatewaySettings = Annotated[Settings, Depends(get_settings)]
 
 
 def error_response(
@@ -175,7 +229,7 @@ OPENAPI_RESPONSES: dict[int | str, dict[str, object]] = {
 
 @app.post("/v1/chat/completions", responses=OPENAPI_RESPONSES)
 async def chat_completions(
-    body: ChatCompletionRequest, upstream: UpstreamClient
+    body: ChatCompletionRequest, upstream: UpstreamClient, settings: GatewaySettings
 ) -> Response:
     """OpenAI-compatible chat completion, forwarded to the upstream model server.
 
@@ -195,8 +249,37 @@ async def chat_completions(
     # so the upstream applies its own defaults instead of receiving `null`.
     payload = body.model_dump(exclude_none=True)
 
-    if body.stream:
-        return await stream_completion(payload, upstream)
+    # Start measuring here, after validation: a request rejected by validation
+    # never cost a model call, so it is not a chat call. (The HTTP server span
+    # still records it, with its 400 status.) From this line on, every path
+    # out of the function must end `call` exactly once with its outcome.
+    call = ChatCallTelemetry(
+        body,
+        provider_name=settings.upstream_provider_name,
+        server_address=upstream.base_url.host,
+        # httpx leaves port as None when the URL uses the scheme's default.
+        server_port=upstream.base_url.port
+        or (443 if upstream.base_url.scheme == "https" else 80),
+    )
+
+    # Safety net: if anything below raises an exception nobody anticipated
+    # (a bug), the call is still ended, with the exception's class name as
+    # its error type, as the conventions suggest. Without this the span would
+    # never end, and so never be exported. end() ignores a second call, so
+    # the paths that already ended the call are unaffected.
+    try:
+        if body.stream:
+            return await stream_completion(payload, upstream, call)
+        return await complete(payload, upstream, call)
+    except Exception as exc:
+        call.end(error_type=type(exc).__qualname__)
+        raise
+
+
+async def complete(
+    payload: dict[str, object], upstream: httpx.AsyncClient, call: ChatCallTelemetry
+) -> Response:
+    """The non-streamed path: one upstream request, one JSON answer."""
 
     # Each failure mode maps to a distinct status, so a client (and later a
     # dashboard) can tell "the model is slow" from "the model is down" from
@@ -206,14 +289,23 @@ async def chat_completions(
     #   upstream 4xx         - same status passed through (e.g. 404 unknown model)
     # Order matters: TimeoutException is a subclass of TransportError, so it
     # must be caught first or every timeout would be reported as a 502.
+    # Each failure ends the call with the same code the client will see in
+    # the error body, so the dashboard's error breakdown and the client's
+    # error message always agree.
     try:
-        response = await upstream.post("/chat/completions", json=payload)
+        # Inside activate(), the httpx instrumentation's client span becomes
+        # a child of the chat span.
+        with call.activate():
+            response = await upstream.post("/chat/completions", json=payload)
     except httpx.TimeoutException:
+        call.end(error_type="upstream_timeout")
         return upstream_timeout_error()
     except httpx.TransportError:
+        call.end(error_type="upstream_unavailable")
         return upstream_unreachable_error()
 
     if response.status_code >= 400:
+        call.end(error_type=upstream_status_error_type(response.status_code))
         return upstream_status_error(response.status_code)
 
     # Validate what came back before handing it on. If the upstream returns
@@ -222,9 +314,13 @@ async def chat_completions(
     try:
         completion = ChatCompletionResponse.model_validate_json(response.content)
     except ValidationError:
+        call.end(error_type="upstream_error")
         return error_response(
             502, "The model server returned an unexpected response", "upstream_error"
         )
+
+    call.record_completion(completion)
+    call.end()
 
     # exclude_unset returns exactly the fields the upstream sent: if it left out
     # `usage`, the client does not suddenly see `"usage": null`. Extra fields the
@@ -245,6 +341,11 @@ def upstream_unreachable_error() -> JSONResponse:
     return error_response(
         502, "The model server could not be reached", "upstream_unavailable"
     )
+
+
+def upstream_status_error_type(status_code: int) -> str:
+    """The telemetry error code for an upstream error status (see below)."""
+    return "upstream_error" if status_code >= 500 else "upstream_rejected"
 
 
 def upstream_status_error(status_code: int) -> JSONResponse:
@@ -282,7 +383,7 @@ def sse_error_event(message: str, error_type: str) -> bytes:
 
 
 async def stream_completion(
-    payload: dict[str, object], upstream: httpx.AsyncClient
+    payload: dict[str, object], upstream: httpx.AsyncClient, call: ChatCallTelemetry
 ) -> Response:
     """Relay a streamed completion from the upstream as server-sent events.
 
@@ -314,17 +415,24 @@ async def stream_completion(
     # Here the response stays open until `relay` (below) closes it.
     request = upstream.build_request("POST", "/chat/completions", json=payload)
     try:
-        response = await upstream.send(request, stream=True)
+        with call.activate():
+            response = await upstream.send(request, stream=True)
     except httpx.TimeoutException:
+        call.end(error_type="upstream_timeout")
         return upstream_timeout_error()
     except httpx.TransportError:
+        call.end(error_type="upstream_unavailable")
         return upstream_unreachable_error()
 
     if response.status_code >= 400:
         # The body is not needed (it is never passed on), but the response
         # must still be closed to return its connection to the pool.
         await response.aclose()
+        call.end(error_type=upstream_status_error_type(response.status_code))
         return upstream_status_error(response.status_code)
+
+    # Reads events out of the bytes as they pass, for telemetry only.
+    parser = SSEJSONParser()
 
     async def relay() -> AsyncIterator[bytes]:
         """Forward the upstream's bytes to the client as they arrive.
@@ -332,18 +440,37 @@ async def stream_completion(
         aiter_raw yields bytes as they come off the socket, with no buffering
         or re-parsing, so the gateway adds almost nothing to TTFT. Upstream
         events are passed through unchanged: they are already in OpenAI's
-        `data: {...}` chunk format, ending with `data: [DONE]`. Later slices
-        that must read the tokens (usage telemetry, Phase 3 output filters)
-        will parse events here instead of passing raw bytes.
+        `data: {...}` chunk format, ending with `data: [DONE]`.
+
+        Each piece of bytes is also fed to the SSE parser, and every complete
+        event it finds goes to telemetry (chunk timings, token counts). That
+        happens before the bytes are yielded, so a chunk's arrival time is
+        taken when the gateway received it, not after the client read it.
+        The client still gets the original bytes; parsing never alters them.
+        (Phase 3's output filters, which must be able to change or stop the
+        answer, will need to forward parsed events instead.)
+
+        `outcome` starts out as "client_disconnected" and is only changed when
+        the loop finishes or the upstream fails. If the client hangs up,
+        Starlette cancels this generator at its current `await` or `yield`;
+        the exception that cancellation raises skips both, so the `finally`
+        sees the initial value. That records disconnects without catching
+        cancellation exceptions, which should always propagate.
         """
+        outcome: str | None = "client_disconnected"
         try:
             async for chunk in response.aiter_raw():
+                for event in parser.feed(chunk):
+                    call.record_stream_event(event)
                 yield chunk
+            outcome = None
         except httpx.TimeoutException:
+            outcome = "upstream_timeout"
             yield sse_error_event(
                 "The model server stopped responding", "upstream_timeout"
             )
         except httpx.TransportError:
+            outcome = "upstream_error"
             yield sse_error_event(
                 "The model server connection was lost", "upstream_error"
             )
@@ -354,6 +481,14 @@ async def stream_completion(
             # without it, an abandoned request keeps burning CPU, and later
             # GPU time and tenant budget, for an answer nobody will read.
             await response.aclose()
+            call.end(error_type=outcome)
+
+    async def close_if_never_started() -> None:
+        """Runs after the response, however it ended (see `background` below)."""
+        await response.aclose()
+        # A no-op if relay() already ended the call, which is the usual case.
+        # It only takes effect when the client left before relay() ever ran.
+        call.end(error_type="client_disconnected")
 
     return StreamingResponse(
         relay(),
@@ -367,7 +502,7 @@ async def stream_completion(
             "X-Accel-Buffering": "no",
         },
         # Belt and braces: if the client disconnects before the generator ever
-        # starts, its `finally` never runs, so close the upstream response here
-        # too. aclose() is safe to call twice.
-        background=BackgroundTask(response.aclose),
+        # starts, its `finally` never runs, so close the upstream response and
+        # end the call here too. Both are safe to call twice.
+        background=BackgroundTask(close_if_never_started),
     )
