@@ -15,6 +15,7 @@ network-ops MCP agent, guardrails/red team, Kubernetes + Cilium zero trust.
 - make lint    ruff check + format check
 - make format  apply ruff autofixes and formatting
 - make test    pytest
+- make run     gateway on :8000 with reload (needs Ollama on :11434)
 - make up      docker compose up (once it exists)
 
 ## Rules
@@ -31,6 +32,9 @@ network-ops MCP agent, guardrails/red team, Kubernetes + Cilium zero trust.
 - After each slice: run make lint and make test, summarize the diff, give one "why"
   worth understanding (2-4 sentences), then pause for a go-ahead.
 - ADRs: create the file as a template with prompts; I write the content.
+  Exception: when I explicitly delegate an ADR, Claude writes it in full and
+  records the delegation (who, when, my words) in its header; I review it in
+  the PR. ADR-002 was delegated this way on 2026-12-10.
 - Never run sudo or anything needing a browser login; print the exact command instead.
 - Flag anything security-relevant as it comes up, unprompted.
 - Environment: WSL2 Ubuntu 24.04, VS Code via WSL, Docker Desktop.

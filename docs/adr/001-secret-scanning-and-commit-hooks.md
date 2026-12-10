@@ -55,7 +55,7 @@ Supporting choices:
   `ruff-pre-commit` mirror.
 - **Pinning:** every remote hook pinned to a full commit SHA.
 
-Layer 2 is implemented in the commit that follows this ADR in the same PR.
+Layer 2 is the `secret-scan` job in `.github/workflows/ci.yml`.
 Layer 3 is a repository setting that has to be turned on by hand (see
 "Consequences").
 

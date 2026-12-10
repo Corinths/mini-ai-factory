@@ -7,7 +7,7 @@
 
 # These targets are commands, not files. Without .PHONY, a file named `test`
 # in the repo root would make `make test` report "up to date" and do nothing.
-.PHONY: setup lint format test
+.PHONY: setup lint format test run
 
 # Install all workspace members and dev tools into .venv, then install the git
 # pre-commit hook (.pre-commit-config.yaml). --install-hooks builds the hook
@@ -28,3 +28,11 @@ format:
 
 test:
 	uv run pytest
+
+# Run the gateway locally on http://127.0.0.1:8000 (API docs at /docs).
+# Expects Ollama on localhost:11434 unless GATEWAY_UPSTREAM_BASE_URL says
+# otherwise (see .env.example). --reload restarts the server when a file is
+# saved; it is for development only, never for a deployed service.
+# Walkthrough: docs/walkthroughs/phase-1-gateway.md
+run:
+	uv run uvicorn gateway.main:app --reload

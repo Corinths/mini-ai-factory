@@ -1,2 +1,109 @@
 # mini-ai-factory
-A laptop-scale secure AI factory: inference, telemetry, agent guardrails, eBPF zero trust
+
+A laptop-scale model of an enterprise AI factory: an inference gateway with
+real telemetry, a network-operations agent, guardrails tested by a red-team
+suite, and zero-trust networking with Cilium and eBPF.
+
+The idea behind it: in an AI factory the GPUs are the easy part. The hard part
+is everything around them, namely the fabric, the security and the
+observability. None of that needs a GPU, so this project builds each of those
+layers on one laptop, with the same open-source pieces enterprise platforms
+build on (OpenTelemetry, MCP, NeMo Guardrails, Cilium/eBPF), and measures what
+each layer costs and what it stops.
+
+## Status
+
+| Phase | What it proves | State |
+|---|---|---|
+| 0. Foundation | The repo is safe to build in: locked deps, hardened CI, secret scanning in three layers | Done, pending merge |
+| 1. Inference gateway and telemetry | Latency and throughput of a local model, measured properly (p50/p99, TTFT) | In progress: OpenAI-compatible gateway with streaming done; telemetry, budgets, load test next |
+| 2. Network-ops MCP server | An agent answers questions from live switch data, and cannot change config without approval | Planned |
+| 3. Guardrails and red team | Attack success rate before and after guardrails, mapped to OWASP LLM Top 10 and MITRE ATLAS | Planned |
+| 4. Kubernetes, Cilium, eBPF | A guardrail bypass still cannot exfiltrate data, because the network says no | Planned |
+| 5. Console and capacity planner | Cost per million tokens at a given latency SLO | Planned |
+
+Full plan: [docs/PLAN.md](docs/PLAN.md) (what each layer is) and
+[docs/ROADMAP.md](docs/ROADMAP.md) (how and when it gets built).
+
+## Architecture
+
+Where it is heading. Dashed links are planned; solid ones exist today.
+
+```mermaid
+flowchart LR
+    client["Client<br/>(any OpenAI SDK, k6, agent)"] --> gw["Gateway<br/>FastAPI, OpenAI-compatible API"]
+    gw --> model["Model server<br/>Ollama (local), vLLM later"]
+    gw -.-> otel["OpenTelemetry<br/>Prometheus, Tempo, Grafana"]
+    gw -.-> redis["Redis<br/>tenant token budgets"]
+    agent["Network-ops MCP agent"] -.-> gw
+    agent -.-> switch["Cisco DevNet NX-OS sandbox"]
+    guard["Guardrails"] -.- gw
+```
+
+Every model call goes through the gateway. That makes it the one place to
+enforce validation, limits, telemetry and guardrails, and in Phase 4 the only
+workload the network allows to reach the model.
+
+## What is built so far
+
+**Gateway** (`services/gateway`): `POST /v1/chat/completions`, compatible with
+OpenAI's API, forwarding to Ollama. It validates every request against an
+allow-list of fields, forwards only what it validated, streams answers as
+server-sent events, maps each upstream failure to its own error, and never
+puts prompt text in an error message. Walkthrough:
+[docs/walkthroughs/phase-1-gateway.md](docs/walkthroughs/phase-1-gateway.md).
+
+**Supply-chain and secret hygiene** (Phase 0):
+
+- One `uv.lock` for every service; CI fails if it is stale.
+- CI runs with a read-only token, every third-party action pinned to a commit
+  SHA, no credentials left on disk after checkout.
+- Secrets are caught in three layers: a gitleaks pre-commit hook, a CI job
+  that scans every commit in a pull request (so a secret added and then
+  deleted still fails the build), and GitHub push protection, a repository
+  setting that rejects known token formats on push.
+
+## Quickstart
+
+Needs [uv](https://docs.astral.sh/uv/) and, to talk to a real model,
+[Ollama](https://ollama.com).
+
+```bash
+make setup                 # install deps and the pre-commit hooks
+make lint                  # ruff lint and format check (what CI runs)
+make test                  # pytest, no model needed
+ollama pull qwen2.5:0.5b   # a small model for trying it out
+make run                   # gateway on http://127.0.0.1:8000, docs at /docs
+```
+
+Then:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model": "qwen2.5:0.5b", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+## Repository layout
+
+```
+services/<name>/     one package per layer, each with src/ and tests/
+docs/adr/            architecture decision records: what was decided, why, tradeoffs
+docs/walkthroughs/   how each phase's code works, line by line, and how to verify it
+docs/PLAN.md         what the project is
+docs/ROADMAP.md      phases, gates and dates
+.github/workflows/   CI: lint, tests, secret scan
+```
+
+## Design decisions
+
+Every significant choice has an ADR with the context, the decision, the
+tradeoffs and the alternatives considered:
+
+- [ADR-000](docs/adr/000-monorepo-and-tooling.md): monorepo, uv workspace, FastAPI, Ruff, pytest, CI hardening
+- [ADR-001](docs/adr/001-secret-scanning-and-commit-hooks.md): secret scanning and commit hooks, in three layers
+- [ADR-002](docs/adr/002-gateway-proxies-openai-compatible-upstream.md): the gateway as a validating proxy to an OpenAI-compatible model server
+
+## Security
+
+The threat model the project builds toward is in [SECURITY.md](SECURITY.md).
