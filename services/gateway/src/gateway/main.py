@@ -129,12 +129,17 @@ def is_health_check(scope: MutableMapping[str, Any]) -> bool:
 # OpenTelemetry log records that include the invalid input values. For this
 # API those values are the prompt, so the feature is off (no log pipeline is
 # configured today, but this keeps it off if one is added).
+# auto_configure=False: FastAPI can also build its own OTLP exporters when the
+# FASTAPI_OTEL_AUTO_CONFIGURE env var is true. configure_telemetry() is the one
+# place exporters are set up; saying False here (which beats the env var)
+# keeps a stray variable from adding a second set that exports everything
+# twice.
 # exclude: health checks, see is_health_check.
 # Rationale: docs/adr/003-telemetry-with-opentelemetry.md §3.
 app = FastAPI(
     title="mini-ai-factory gateway",
     lifespan=lifespan,
-    telemetry={"logs": False, "exclude": is_health_check},
+    telemetry={"logs": False, "auto_configure": False, "exclude": is_health_check},
 )
 
 
