@@ -50,13 +50,20 @@ def build_upstream_client(settings: Settings) -> httpx.AsyncClient:
 
     base_url: requests are made with relative paths ("/chat/completions") and
     httpx joins them onto the configured ".../v1".
-    timeout: applies to connecting, each read, each write and getting a pooled
-    connection. Without it, httpx's default is 5 seconds, far too short for a
-    CPU model generating a long answer.
+    timeout: httpx's default is 5 seconds for everything, far too short for a
+    CPU model generating a long answer. Here, reading, writing and waiting for
+    a pooled connection get the long upstream timeout, while establishing the
+    TCP connection gets a short one, so "the model server is down" is detected
+    in seconds instead of minutes. Note the read timeout is per read, not per
+    request: a stream that keeps sending tokens never hits it, only one that
+    goes silent for that long.
     """
     return httpx.AsyncClient(
         base_url=str(settings.upstream_base_url),
-        timeout=httpx.Timeout(settings.upstream_timeout_seconds),
+        timeout=httpx.Timeout(
+            settings.upstream_timeout_seconds,
+            connect=settings.upstream_connect_timeout_seconds,
+        ),
     )
 
 

@@ -1,9 +1,11 @@
 # ADR-002: The gateway is a validating proxy to an OpenAI-compatible upstream
 
-- Status: Proposed. Drafted by Claude at Connor's request on 2026-12-10. The
-  working agreement in `CLAUDE.md` says Connor writes ADRs: rewrite the parts
-  you would explain differently, then mark this Accepted.
+- Status: Accepted
 - Date: 2026-12-10
+- Authorship: written by Claude. Connor delegated the writing of this ADR on
+  2026-12-10 ("finish the decision notes using best judgement and current
+  practices") instead of writing it himself, as `CLAUDE.md` otherwise asks.
+  The decisions match the code merged with it; Connor reviews them with the PR.
 - Code: `services/gateway/src/gateway/` (`main.py`, `schemas.py`, `config.py`)
 - Walkthrough: `docs/walkthroughs/phase-1-gateway.md`
 
@@ -163,6 +165,18 @@ anything else the upstream added.
 - `choices` is typed loosely (`list[dict]`) for now. The gateway does not read
   it yet; Phase 3's output filters will give it a strict model.
 
+### Alternatives
+
+- **Pass the body through untouched** (validate nothing, or only check that it
+  is JSON). The least code, and every upstream option works on day one, but
+  the gateway then cannot promise anything about what reaches the model.
+- **A deny-list of known-dangerous fields.** Lets new fields through by
+  default, which is the wrong default at a trust boundary: the list is always
+  one upstream release behind.
+- **Validate requests but not responses.** Saves a parse per answer, but a
+  misconfigured base URL (pointing at some other HTTP service) would return
+  that service's body to clients as if it were a completion.
+
 ---
 
 ## 4. Configuration from environment variables via pydantic-settings
@@ -189,7 +203,17 @@ variables from colliding when services share one `.env` or compose file.
   It is maintained by the Pydantic team and the project already depends on
   Pydantic.
 - `lru_cache` makes settings a process-wide singleton. Tests that need other
-  values override the dependency or clear the cache.
+  values build their own `Settings()` (see `tests/test_config.py`) or override
+  the client dependency.
+
+### Alternatives
+
+- **`os.environ.get` with manual parsing.** No dependency, but every setting
+  needs its own conversion and error message, and mistakes surface late.
+- **A YAML or TOML config file.** Good for large nested config; this service
+  has a handful of scalars, and Kubernetes and compose both inject
+  environment variables natively. A file can be added later without changing
+  the `Settings` class, because pydantic-settings supports several sources.
 
 ---
 
@@ -211,8 +235,20 @@ it when the server stops. Routes receive it through `Depends(get_upstream)`.
 - **Testability.** Because routes ask for the client instead of importing a
   global, a test swaps in a fake with one line (§8) and the route code runs
   unchanged.
-- **An explicit timeout.** httpx's default is 5 seconds, which would cut off
-  most answers from a CPU model. The default here is 120 seconds, configurable.
+- **Explicit timeouts, split in two.** httpx's default is 5 seconds for
+  everything, which would cut off most answers from a CPU model. The client
+  instead gets two values:
+  - `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` (default 120) for reading, writing and
+    waiting for a pooled connection. It applies to each read, not the whole
+    request, so a stream that keeps producing tokens never hits it; only an
+    upstream that goes silent for that long does.
+  - `GATEWAY_UPSTREAM_CONNECT_TIMEOUT_SECONDS` (default 5) for opening the TCP
+    connection. A healthy model server on the same host or network accepts a
+    connection in milliseconds. If the address silently drops packets (a
+    stopped VM, a firewall), one shared timeout would make every request
+    wait the full 120 s before its 502; the short connect timeout reports it
+    in seconds. A server that is simply not running refuses at once and is
+    not affected either way.
 
 ### Alternatives
 
@@ -262,6 +298,20 @@ message is written by the gateway.
   client side ("rejected with status 400", but why?). Once telemetry lands, the
   reason belongs in the gateway's own logs, with content redacted, not in the
   response.
+- An upstream 404 for an unknown model reaches the client as a 404, which a
+  client could mistake for "wrong gateway URL". The `upstream_rejected` code
+  is what tells the two apart.
+
+### Alternatives
+
+- **Pass upstream errors through unchanged.** Most informative, but leaks
+  whatever the upstream chooses to put in an error, prompt fragments
+  included, and gives clients a different error shape per model server.
+- **Turn every failure into 500.** Simple, but erases the distinctions above
+  that operators and retry logic depend on.
+- **RFC 9457 problem details** (`application/problem+json`), the general HTTP
+  standard for error bodies. A good default for a new API, but OpenAI clients
+  would not parse it, which defeats §1.
 
 ---
 
@@ -348,6 +398,17 @@ gateway. No network, no Ollama, so the tests run in CI as-is.
   manual for now (walkthrough, "Verify it yourself"), and becomes automatic
   when docker-compose and the k6 load test land.
 
+### Alternatives
+
+- **A real Ollama in CI** with a tiny model. Tests the real thing, but adds
+  minutes and a multi-hundred-megabyte download to every run, and still
+  cannot produce timeouts or mid-stream drops on demand. Worth adding later
+  as a separate, slower job.
+- **`respx` or `pytest-httpx`,** libraries that patch httpx globally. They do
+  the same job with more magic; `MockTransport` is built into httpx and the
+  dependency override already gives a clean seam, so no extra dependency is
+  needed.
+
 ---
 
 ## Consequences
@@ -359,6 +420,22 @@ gateway. No network, no Ollama, so the tests run in CI as-is.
 - The gateway is now the single place to add auth, budgets, telemetry and
   guardrails. Each later slice adds one of them here.
 
+## How this is checked
+
+Each decision above has something that fails if the code drifts from it:
+
+| Decision | Checked by |
+|---|---|
+| Unknown fields rejected; only validated fields forwarded (§3) | `test_invalid_requests_are_rejected_before_any_upstream_call`, `test_forwards_validated_request_and_returns_completion` |
+| Bad settings stop startup; connect and read timeouts are separate (§4, §5) | `test_bad_settings_fail_at_startup`, `test_connect_timeout_is_separate_from_read_timeout` |
+| Each failure maps to its own status and code; no prompt in errors (§6) | `test_upstream_failures_map_to_distinct_errors`, `test_validation_errors_do_not_echo_the_prompt`, `test_upstream_error_body_is_not_passed_to_the_client` |
+| Streams relay, report pre-stream failures as real statuses, and report mid-stream failures in-band (§7) | `test_stream_relays_upstream_events_unchanged`, `test_stream_failures_before_first_byte_are_real_http_errors`, `test_stream_failure_mid_answer_is_reported_in_band` |
+| All of the above on every change | `make lint` and `make test` in the `lint-and-test` CI job |
+
+Not checked automatically yet: behaviour against a real Ollama (manual, see
+the walkthrough) and closing the upstream when a real client disconnects
+(checked by hand against a stub server under Uvicorn).
+
 ## Revisit when
 
 - **Per-tenant API keys arrive** (next Phase 1 slices). Add an auth
@@ -369,8 +446,9 @@ gateway. No network, no Ollama, so the tests run in CI as-is.
   relaying raw bytes.
 - **Tool calling arrives** (Phase 2). Add the `tool` role and `tools` field to
   the allow-list, deliberately.
-- **The upstream becomes remote or TLS.** Revisit the timeout, add retries for
-  idempotent failures (connection refused, not mid-generation), and consider a
-  readiness endpoint that checks the upstream.
+- **The upstream becomes remote or TLS.** Revisit both timeouts, add retries
+  only for failures before the request reached the model (connection refused
+  or connect timeout, never mid-generation, which would bill twice), and
+  consider a readiness endpoint that checks the upstream.
 - **Payload size matters.** Add a request size limit at the gateway so one
   huge prompt cannot tie up the model.

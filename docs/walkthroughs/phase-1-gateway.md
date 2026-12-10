@@ -22,6 +22,7 @@ services/gateway/
 │   └── main.py             the app: lifespan, routes, error mapping, streaming
 └── tests/
     ├── test_healthz.py
+    ├── test_config.py             settings and timeouts (4 tests)
     └── test_chat_completions.py   19 tests against a fake model server
 ```
 
@@ -42,12 +43,15 @@ function names are the places to read along.
 
 Before any request, uvicorn runs the lifespan hook once:
 
-1. `get_settings()` (`config.py`) reads `GATEWAY_UPSTREAM_BASE_URL` and
-   `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` from the environment (or `.env`), checks
-   their types, and caches the result. A bad value stops the server here, with
+1. `get_settings()` (`config.py`) reads `GATEWAY_UPSTREAM_BASE_URL`,
+   `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` and
+   `GATEWAY_UPSTREAM_CONNECT_TIMEOUT_SECONDS` from the environment (or
+   `.env`), checks their types, and caches the result. A bad value stops the server here, with
    the variable's name in the error.
 2. `build_upstream_client()` creates the one `httpx.AsyncClient` the process
-   will use, with the base URL and timeout from settings. It holds a pool of
+   will use, with the base URL and timeouts from settings: 5 seconds to open
+   a connection, 120 seconds for each read after that (ADR-002 §5 explains
+   the split). It holds a pool of
    connections that every request reuses.
 3. The client is stored on `app.state.upstream`. On shutdown, the code after
    `yield` closes it.
@@ -253,7 +257,7 @@ per-tenant keys slice.
 
 ## How the tests work
 
-`make test` runs the gateway's 20 tests in well under a second, with no Ollama and
+`make test` runs the gateway's 24 tests in well under a second, with no Ollama and
 no network. The setup is at the top of `tests/test_chat_completions.py`:
 
 - **The fake model server** is `httpx.MockTransport(handler)`. `handler` is a
@@ -283,19 +287,22 @@ What the tests pin down:
 | Streamed events relayed byte for byte; upstream closed at the end | `test_stream_relays_upstream_events_unchanged` |
 | Streaming failures before the first byte are real HTTP errors | `test_stream_failures_before_first_byte_are_real_http_errors` |
 | Upstream dying mid-stream ends with an error event; upstream closed | `test_stream_failure_mid_answer_is_reported_in_band` |
+| Bad setting values stop startup, naming the setting | `test_bad_settings_fail_at_startup` |
+| Connect timeout is short and separate from the read timeout | `test_connect_timeout_is_separate_from_read_timeout` |
 
 ## What was checked, and what was not
 
 Checked where this was written:
 
-- `make lint` and `make test` pass (19 chat-completion tests, 1 health test).
+- `make lint` and `make test` pass (19 chat-completion tests, 4 settings tests,
+  1 health test).
 - The gateway was run under uvicorn against small fake model servers over
   real sockets: a non-streamed request returned the fake's answer through the
   lifespan-created client; a streamed request delivered its first event to
   curl about 40 ms after the fake sent it; and closing curl mid-answer closed
   the gateway's connection to the fake within one chunk.
 - A bad `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` stops startup with an error naming
-  it.
+  it (now also a unit test).
 
 Not checked, because it needs your machine:
 

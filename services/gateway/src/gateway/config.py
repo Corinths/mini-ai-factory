@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     # connection forever. gt=0 rejects zero and negative values at startup.
     upstream_timeout_seconds: float = Field(default=120.0, gt=0)
 
+    # Seconds to wait for the TCP connection itself, separate from the above.
+    # Connecting to a healthy server on the same machine or network takes
+    # milliseconds; if it takes seconds, the server is down or unreachable.
+    # Without a separate value, a model server whose address silently drops
+    # packets would hold each request for the full 120 s before the 502.
+    upstream_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+
 
 @lru_cache
 def get_settings() -> Settings:
